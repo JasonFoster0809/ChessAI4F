@@ -1,0 +1,52 @@
+# ChessAI4F
+
+BitChess is a C++17 UCI chess engine with handcrafted evaluation and NNUE support. This repository contains the engine source, the Fathom tablebase dependency, an NNUE evaluation test runner, and two trained networks.
+
+## Build on Windows
+
+Use a GCC/G++ toolchain such as Strawberry Perl or MinGW-w64. From the repository root:
+
+```powershell
+gcc -O2 -Ithird_party/fathom -c third_party/fathom/tbprobe.c -o tbprobe.o
+g++ -std=c++17 -O3 -march=native -pthread -Ithird_party/fathom -o bitchess.exe main_v091.cpp tbprobe.o
+```
+
+`-march=native` optimizes for the current machine. Remove it when building a binary intended for other CPUs.
+
+## Networks
+
+| File | Format | SHA-256 | Notes |
+| --- | --- | --- | --- |
+| `models/nnue_full_h512.bin` | `LCNNUE01` | `8C8A681E9C137D561FBDA4C28C410C0C2BAC4BA4FCB5578A76226D196350ABE2` | 8 king buckets, 512 hidden units |
+| `models/kaggle_v2_nnue768.bin` | `NNUE768` | `63808C72403F7C311B504EFD87E6577999A7DD70F9375D2FD1B89901F9B126A9` | 512 hidden units, 32/32 output layers; experimental |
+
+Both formats are supported by the engine's `EvalFile` option. To select a network in a UCI GUI, set `EvalFile` to its path and leave `UseNNUE` enabled. For example:
+
+```text
+setoption name EvalFile value models/nnue_full_h512.bin
+setoption name UseNNUE value true
+```
+
+For the command-line evaluator in PowerShell:
+
+```powershell
+$env:EVALFILE = ".\models\nnue_full_h512.bin"
+.\bitchess.exe nnue-eval "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+```
+
+`nnue-eval` reports the pure network evaluation in centipawns from the side-to-move perspective; it does not run search.
+
+## Evaluation test
+
+The test runner compares the engine's pure NNUE evaluations with expected centipawn values:
+
+```powershell
+python .\nnue_eval_test.py --engine .\bitchess.exe --self-test
+python .\nnue_eval_test.py --engine .\bitchess.exe --network .\models\nnue_full_h512.bin --cases .\eval_cases.txt --tolerance 2
+```
+
+Each non-comment line in `eval_cases.txt` must have the form `FEN | expected_cp`. The self-test creates a temporary synthetic `LCNNUE01` network and checks it against the Python reference evaluator.
+
+## Licensing
+
+No reuse license has been assigned to the BitChess source or the NNUE weights. Their presence in this public repository does not grant permission to reuse them. The Fathom files retain their separate terms in `third_party/fathom/LICENSE`.

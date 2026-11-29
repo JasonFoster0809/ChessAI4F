@@ -1,0 +1,2724 @@
+// BitChess 0.9: bitboards + magic bitboards + legal movegen + alpha-beta search + NNUE + UCI (threaded).
+// Square index: a1 = 0, b1 = 1, ... h1 = 7, a2 = 8, ... h8 = 63.
+// Build:  gcc -O2 -Ithird_party/fathom -c third_party/fathom/tbprobe.c -o tbprobe.o
+//         g++ -std=c++17 -O3 -march=native -pthread -Ithird_party/fathom -o bitchess main.cpp tbprobe.o
+//         (C++17 is required: std::filesystem and over-aligned heap allocation for the 64-byte aligned accumulators.
+//          Add -DNNUE_CHECK to verify every incremental accumulator against a from-scratch rebuild.)
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <new>
+#include <random>
+#include <iostream>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+#include "third_party/fathom/tbprobe.h"
+
+using U64 = uint64_t;
+std::mutex g_syzygyMutex;
+std::string g_syzygyPath;
+unsigned g_syzygyLargest = 0;
+bool g_syzygyHasDtz = false;
+int g_syzygyProbeLimit = 7;
+
+enum Color { WHITE, BLACK };
+enum Piece { PAWN, KNIGHT, BISHOP, ROOK, QUEEN, KING, NO_PIECE };
+enum Flags { F_CAPTURE = 1, F_DOUBLE = 2, F_EP = 4, F_CASTLE = 8 };
+enum Castling { WK = 1, WQ = 2, BK = 4, BQ = 8 };
+
+constexpr U64 FILE_A = 0x0101010101010101ULL, FILE_H = FILE_A << 7;
+
+inline U64 bit(int sq) { return 1ULL << sq; }
+inline int popcount(U64 b) { return __builtin_popcountll(b); }
+inline int lsb(U64 b) { return __builtin_ctzll(b); }
+inline int popLsb(U64& b) { int s = lsb(b); b &= b - 1; return s; }
+
+// ---------- Output (the search runs in its own thread, so serialize printing) ----------
+std::mutex outMutex;
+void emit(const std::string& s) {
+    std::lock_guard<std::mutex> g(outMutex);
+    std::cout << s << std::endl;
+}
+
+// ---------- Attack tables ----------
+U64 knightAtt[64], kingAtt[64], pawnAtt[2][64];
+U64 fileMask[8], adjFileMask[8], passedMask[2][64], shieldMask[2][64];
+int castleMask[64];
+int lmrTable[64][64];
+U64 zPiece[2][6][64], zCastle[16], zEp[8], zSide;
+
+U64 rngState = 0x9E3779B97F4A7C15ULL;
+U64 rnd() {  // splitmix64
+    U64 z = (rngState += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+// Slow ray-walking sliders: used only to build the magic tables (and as the reference).
+U64 slowSlide(int sq, U64 occ, const int dr[4], const int df[4]) {
+    U64 a = 0;
+    int r = sq / 8, f = sq % 8;
+    for (int d = 0; d < 4; d++) {
+        int rr = r + dr[d], ff = f + df[d];
+        while (rr >= 0 && rr < 8 && ff >= 0 && ff < 8) {
+            U64 b = bit(rr * 8 + ff);
+            a |= b;
+            if (occ & b) break;
+            rr += dr[d];
+            ff += df[d];
+        }
+    }
+    return a;
+}
+U64 slowRook(int sq, U64 occ) {
+    static const int dr[4] = {1, -1, 0, 0}, df[4] = {0, 0, 1, -1};
+    return slowSlide(sq, occ, dr, df);
+}
+U64 slowBishop(int sq, U64 occ) {
+    static const int dr[4] = {1, 1, -1, -1}, df[4] = {1, -1, 1, -1};
+    return slowSlide(sq, occ, dr, df);
+}
+
+// ---------- Magic bitboards (magics are found at startup, takes a few ms) ----------
+struct Magic { U64 mask, magic; U64* att; int shift; };
+Magic rookMagic[64], bishopMagic[64];
+U64 rookTable[102400], bishopTable[5248];
+
+inline U64 rookAtt(int sq, U64 occ) {
+    const Magic& m = rookMagic[sq];
+    return m.att[((occ & m.mask) * m.magic) >> m.shift];
+}
+inline U64 bishopAtt(int sq, U64 occ) {
+    const Magic& m = bishopMagic[sq];
+    return m.att[((occ & m.mask) * m.magic) >> m.shift];
+}
+
+void initMagics(bool rook) {
+    Magic* M = rook ? rookMagic : bishopMagic;
+    U64* table = rook ? rookTable : bishopTable;
+    U64 state = 0x2545F4914F6CDD1DULL;  // xorshift64*, independent from the zobrist RNG
+    auto next = [&]() {
+        state ^= state >> 12; state ^= state << 25; state ^= state >> 27;
+        return state * 0x2545F4914F6CDD1DULL;
+    };
+    std::vector<U64> occs(4096), refs(4096), tab(4096);
+    std::vector<int> stamp(4096);
+    int offset = 0;
+    for (int sq = 0; sq < 64; sq++) {
+        int r = sq / 8, f = sq % 8;
+        U64 edges = ((0xFFULL | (0xFFULL << 56)) & ~(0xFFULL << (8 * r))) | ((FILE_A | FILE_H) & ~(FILE_A << f));
+        U64 mask = (rook ? slowRook(sq, 0) : slowBishop(sq, 0)) & ~edges;
+        int bits = popcount(mask), size = 1 << bits, n = 0;
+        U64 sub = 0;
+        do {  // enumerate every blocker subset (carry-rippler)
+            occs[n] = sub;
+            refs[n] = rook ? slowRook(sq, sub) : slowBishop(sq, sub);
+            n++;
+            sub = (sub - mask) & mask;
+        } while (sub);
+        Magic& m = M[sq];
+        m.mask = mask; m.shift = 64 - bits; m.att = table + offset;
+        std::fill(stamp.begin(), stamp.begin() + size, 0);
+        for (int attempt = 1;; attempt++) {
+            U64 magic = next() & next() & next();
+            if (popcount((mask * magic) >> 56) < 6) continue;
+            bool ok = true;
+            for (int i = 0; i < n && ok; i++) {
+                int idx = (int)((occs[i] * magic) >> m.shift);
+                if (stamp[idx] != attempt) { stamp[idx] = attempt; tab[idx] = refs[i]; }
+                else if (tab[idx] != refs[i]) ok = false;
+            }
+            if (!ok) continue;
+            m.magic = magic;
+            for (int i = 0; i < n; i++) m.att[(occs[i] * magic) >> m.shift] = refs[i];
+            break;
+        }
+        offset += size;
+    }
+}
+
+void initTables() {
+    const int kn[8][2] = {{1, 2}, {2, 1}, {-1, 2}, {-2, 1}, {1, -2}, {2, -1}, {-1, -2}, {-2, -1}};
+    const int kg[8][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {1, -1}, {-1, 1}, {-1, -1}};
+    for (int f = 0; f < 8; f++) {
+        fileMask[f] = FILE_A << f;
+        adjFileMask[f] = (f > 0 ? FILE_A << (f - 1) : 0) | (f < 7 ? FILE_A << (f + 1) : 0);
+    }
+    for (int sq = 0; sq < 64; sq++) {
+        int r = sq / 8, f = sq % 8;
+        knightAtt[sq] = kingAtt[sq] = pawnAtt[0][sq] = pawnAtt[1][sq] = 0;
+        for (auto& d : kn) {
+            int rr = r + d[0], ff = f + d[1];
+            if (rr >= 0 && rr < 8 && ff >= 0 && ff < 8) knightAtt[sq] |= bit(rr * 8 + ff);
+        }
+        for (auto& d : kg) {
+            int rr = r + d[0], ff = f + d[1];
+            if (rr >= 0 && rr < 8 && ff >= 0 && ff < 8) kingAtt[sq] |= bit(rr * 8 + ff);
+        }
+        for (int df : {-1, 1}) {
+            int ff = f + df;
+            if (ff < 0 || ff > 7) continue;
+            if (r < 7) pawnAtt[WHITE][sq] |= bit((r + 1) * 8 + ff);
+            if (r > 0) pawnAtt[BLACK][sq] |= bit((r - 1) * 8 + ff);
+        }
+        // Passed-pawn mask (files f-1..f+1, all ranks in front) and king pawn-shield mask (next two ranks).
+        passedMask[WHITE][sq] = passedMask[BLACK][sq] = shieldMask[WHITE][sq] = shieldMask[BLACK][sq] = 0;
+        for (int rr = 0; rr < 8; rr++)
+            for (int ff = std::max(0, f - 1); ff <= std::min(7, f + 1); ff++) {
+                U64 b = bit(rr * 8 + ff);
+                if (rr > r) passedMask[WHITE][sq] |= b;
+                if (rr < r) passedMask[BLACK][sq] |= b;
+                if (rr == r + 1 || rr == r + 2) shieldMask[WHITE][sq] |= b;
+                if (rr == r - 1 || rr == r - 2) shieldMask[BLACK][sq] |= b;
+            }
+        castleMask[sq] = 15;
+    }
+    initMagics(true);
+    initMagics(false);
+    for (int c = 0; c < 2; c++) for (int p = 0; p < 6; p++) for (int q = 0; q < 64; q++) zPiece[c][p][q] = rnd();
+    for (auto& k : zCastle) k = rnd();
+    for (auto& k : zEp) k = rnd();
+    zSide = rnd();
+    for (int d = 1; d < 64; d++)
+        for (int m = 1; m < 64; m++) lmrTable[d][m] = (int)(0.75 + std::log((double)d) * std::log((double)m) / 2.25);
+    castleMask[0] &= ~WQ;  castleMask[4] &= ~(WK | WQ);  castleMask[7] &= ~WK;
+    castleMask[56] &= ~BQ; castleMask[60] &= ~(BK | BQ); castleMask[63] &= ~BK;
+}
+
+inline U64 pawnAttacksBB(int c, U64 p) {
+    return c == WHITE ? (((p << 7) & ~FILE_H) | ((p << 9) & ~FILE_A))
+                      : (((p >> 9) & ~FILE_H) | ((p >> 7) & ~FILE_A));
+}
+
+// ---------- Move ----------
+struct Move {
+    uint8_t from = 0, to = 0, promo = 0, flags = 0;  // promo: piece type, 0 = none
+};
+
+struct MoveList {
+    Move m[256];
+    int n = 0;
+    void add(int f, int t, int fl = 0, int pr = 0) {
+        m[n].from = f; m[n].to = t; m[n].flags = fl; m[n].promo = pr;
+        n++;
+    }
+};
+
+std::string moveStr(const Move& m) {
+    std::string s;
+    s += char('a' + m.from % 8); s += char('1' + m.from / 8);
+    s += char('a' + m.to % 8);   s += char('1' + m.to / 8);
+    if (m.promo) s += "?nbrqk"[m.promo];  // index 1..5 -> n b r q k
+    return s;
+}
+
+// ---------- NNUE weights (loader + evaluation further below) ----------
+constexpr int NN_MAXH = 512;  // maximum hidden size (each per-ply accumulator holds 2 x NN_MAXH int16 values)
+constexpr int NN_QA = 255;    // fixed by the file format: the loader rejects anything else, so loops can use the constant
+
+// 64-byte aligned storage for the weights so that every row of w1 starts on a cache line when h is a multiple of 32.
+template <class T>
+struct AlignedAlloc {
+    using value_type = T;
+    AlignedAlloc() = default;
+    template <class U> AlignedAlloc(const AlignedAlloc<U>&) {}
+    T* allocate(size_t n) { return static_cast<T*>(::operator new(n * sizeof(T), std::align_val_t(64))); }
+    void deallocate(T* p, size_t) { ::operator delete(p, std::align_val_t(64)); }
+    template <class U> bool operator==(const AlignedAlloc<U>&) const { return true; }
+    template <class U> bool operator!=(const AlignedAlloc<U>&) const { return false; }
+};
+template <class T> using AlignedVec = std::vector<T, AlignedAlloc<T>>;
+
+struct NNUE {
+    int version = 1;  // 1 = CReLU: clamp(x, 0, qa);  2 = SCReLU: clamp(x, 0, qa)^2 / qa
+    int h = 0, qa = NN_QA, qb = 64, scale = 400;
+    AlignedVec<int16_t> w1, b1, w2;  // w1[feature * h + i]
+    int32_t b2 = 0;
+};
+NNUE g_nnue;
+constexpr int NN_BUCKETS = 8;
+constexpr int NN_OUTPUT_BUCKETS = 8;
+struct BucketedNNUE {
+    int h = 0, qa = NN_QA, qb = 64, scale = 400;
+    std::vector<int16_t> w1, b1, outW;
+    std::vector<int32_t> outBias;
+};
+BucketedNNUE g_bucketedNNUE;
+bool g_useBucketedNNUE = false;
+struct NNUE768 {
+    int h = 512, l1 = 32, l2 = 32, qa = NN_QA, qb = 64, scale = 400;
+    std::vector<int16_t> ftW, ftB;
+    std::vector<int8_t> l1W, l2W, outW;
+    std::vector<int32_t> l1B, l2B;
+    int32_t outB = 0;
+};
+NNUE768 g_nnue768;
+bool g_useNNUE768 = false;
+bool g_useNNUE = false;
+uint32_t g_nnGen = 1;  // bumped whenever the net changes or is toggled: invalidates accumulators already built
+std::string g_nnueInfo = "NNUE not loaded (using handcrafted eval)";
+
+// ---------- Board ----------
+struct Board {
+    U64 pc[2][6] = {};
+    U64 occ[2] = {};
+    U64 all = 0;
+    uint8_t mb[64];  // piece type on each square (NO_PIECE if empty)
+    int stm = WHITE, castling = 0, ep = -1, half = 0, full = 1;
+    U64 key = 0;  // Zobrist hash
+
+    Board() { std::fill(mb, mb + 64, (uint8_t)NO_PIECE); }
+
+    // En-passant square only enters the hash if the side to move can really capture there.
+    bool epHashed() const { return ep >= 0 && (pawnAtt[stm ^ 1][ep] & pc[stm][PAWN]); }
+
+    void addPiece(int c, int p, int sq) {
+        pc[c][p] |= bit(sq); occ[c] |= bit(sq); all |= bit(sq); mb[sq] = p; key ^= zPiece[c][p][sq];
+    }
+    void removePiece(int c, int p, int sq) {
+        pc[c][p] &= ~bit(sq); occ[c] &= ~bit(sq); all &= ~bit(sq); mb[sq] = NO_PIECE; key ^= zPiece[c][p][sq];
+    }
+
+    bool setFen(const std::string& fen) {
+        *this = Board();
+        std::istringstream ss(fen);
+        std::string place, side, cast, epS;
+        if (!(ss >> place >> side >> cast >> epS)) return false;
+        int r = 7, f = 0;
+        for (char ch : place) {
+            if (ch == '/') { r--; f = 0; }
+            else if (isdigit(ch)) f += ch - '0';
+            else {
+                int c = isupper(ch) ? WHITE : BLACK;
+                int p;
+                switch (tolower(ch)) {
+                    case 'p': p = PAWN; break;   case 'n': p = KNIGHT; break;
+                    case 'b': p = BISHOP; break; case 'r': p = ROOK; break;
+                    case 'q': p = QUEEN; break;  case 'k': p = KING; break;
+                    default: return false;
+                }
+                if (r < 0 || f > 7) return false;
+                addPiece(c, p, r * 8 + f++);
+            }
+        }
+        // Both sides need exactly one king, otherwise lsb(0) etc. is undefined behaviour.
+        if (popcount(pc[WHITE][KING]) != 1 || popcount(pc[BLACK][KING]) != 1) return false;
+        stm = (side == "w") ? WHITE : BLACK;
+        for (char ch : cast) {
+            if (ch == 'K') castling |= WK;
+            if (ch == 'Q') castling |= WQ;
+            if (ch == 'k') castling |= BK;
+            if (ch == 'q') castling |= BQ;
+        }
+        // Castling rights are only kept if the king and rook really are on their home squares.
+        if (!(pc[WHITE][KING] & bit(4))) castling &= ~(WK | WQ);
+        if (!(pc[BLACK][KING] & bit(60))) castling &= ~(BK | BQ);
+        if (!(pc[WHITE][ROOK] & bit(7)))  castling &= ~WK;
+        if (!(pc[WHITE][ROOK] & bit(0)))  castling &= ~WQ;
+        if (!(pc[BLACK][ROOK] & bit(63))) castling &= ~BK;
+        if (!(pc[BLACK][ROOK] & bit(56))) castling &= ~BQ;
+        ep = -1;
+        if (epS.size() >= 2 && epS[0] >= 'a' && epS[0] <= 'h' && epS[1] >= '1' && epS[1] <= '8')
+            ep = (epS[0] - 'a') + (epS[1] - '1') * 8;
+        if (!(ss >> half)) half = 0;
+        if (!(ss >> full)) full = 1;
+        key ^= zCastle[castling];
+        if (epHashed()) key ^= zEp[ep & 7];
+        if (stm == BLACK) key ^= zSide;
+        return true;
+    }
+
+    // All pieces (both colors) attacking `sq`, given an occupancy (used by SEE with x-rays).
+    U64 attackersTo(int sq, U64 o) const {
+        return (pawnAtt[BLACK][sq] & pc[WHITE][PAWN]) | (pawnAtt[WHITE][sq] & pc[BLACK][PAWN]) |
+               (knightAtt[sq] & (pc[WHITE][KNIGHT] | pc[BLACK][KNIGHT])) |
+               (kingAtt[sq] & (pc[WHITE][KING] | pc[BLACK][KING])) |
+               (bishopAtt(sq, o) & (pc[WHITE][BISHOP] | pc[BLACK][BISHOP] | pc[WHITE][QUEEN] | pc[BLACK][QUEEN])) |
+               (rookAtt(sq, o) & (pc[WHITE][ROOK] | pc[BLACK][ROOK] | pc[WHITE][QUEEN] | pc[BLACK][QUEEN]));
+    }
+
+    // Is `sq` attacked by any piece of color `by`?
+    bool attacked(int sq, int by) const {
+        if (pawnAtt[by ^ 1][sq] & pc[by][PAWN]) return true;
+        if (knightAtt[sq] & pc[by][KNIGHT]) return true;
+        if (kingAtt[sq] & pc[by][KING]) return true;
+        if (bishopAtt(sq, all) & (pc[by][BISHOP] | pc[by][QUEEN])) return true;
+        if (rookAtt(sq, all) & (pc[by][ROOK] | pc[by][QUEEN])) return true;
+        return false;
+    }
+
+    bool inCheck(int c) const {
+        return attacked(lsb(pc[c][KING]), c ^ 1);
+    }
+
+    void make(const Move& m) {
+        int us = stm, them = us ^ 1;
+        int p = mb[m.from];
+        key ^= zCastle[castling];
+        if (epHashed()) key ^= zEp[ep & 7];
+        bool capture = m.flags & (F_CAPTURE | F_EP);
+        if (m.flags & F_EP) removePiece(them, PAWN, us == WHITE ? m.to - 8 : m.to + 8);
+        else if (m.flags & F_CAPTURE) removePiece(them, mb[m.to], m.to);
+        removePiece(us, p, m.from);
+        addPiece(us, m.promo ? m.promo : p, m.to);
+        if (m.flags & F_CASTLE) {
+            if (m.to > m.from) { removePiece(us, ROOK, m.to + 1); addPiece(us, ROOK, m.to - 1); }
+            else               { removePiece(us, ROOK, m.to - 2); addPiece(us, ROOK, m.to + 1); }
+        }
+        ep = (m.flags & F_DOUBLE) ? (m.from + m.to) / 2 : -1;
+        castling &= castleMask[m.from] & castleMask[m.to];
+        key ^= zCastle[castling] ^ zSide;
+        half = (p == PAWN || capture) ? 0 : half + 1;
+        if (us == BLACK) full++;
+        stm = them;
+        if (epHashed()) key ^= zEp[ep & 7];
+    }
+
+    // Pass the move (null move pruning). half = 0 so repetition checks never look through it.
+    void makeNull() {
+        if (epHashed()) key ^= zEp[ep & 7];
+        ep = -1;
+        key ^= zSide;
+        half = 0;
+        stm ^= 1;
+    }
+
+    bool hasNonPawnMaterial(int c) const {
+        return (pc[c][KNIGHT] | pc[c][BISHOP] | pc[c][ROOK] | pc[c][QUEEN]) != 0;
+    }
+
+    // capsOnly: captures, en passant and promotions only (quiescence search, when not in check).
+    void genPseudo(MoveList& ml, bool capsOnly = false) const {
+        int us = stm, them = us ^ 1;
+        U64 notOwn = capsOnly ? occ[them] : ~occ[us];
+
+        // Pawns
+        int up = us == WHITE ? 8 : -8;
+        int startRank = us == WHITE ? 1 : 6;
+        int promoRank = us == WHITE ? 7 : 0;
+        U64 pawns = pc[us][PAWN];
+        while (pawns) {
+            int from = popLsb(pawns);
+            int to = from + up;
+            if (!(all & bit(to))) {
+                if (to / 8 == promoRank) { for (int pr = QUEEN; pr >= KNIGHT; pr--) ml.add(from, to, 0, pr); }
+                else if (!capsOnly) {
+                    ml.add(from, to);
+                    if (from / 8 == startRank && !(all & bit(to + up))) ml.add(from, to + up, F_DOUBLE);
+                }
+            }
+            U64 caps = pawnAtt[us][from] & occ[them];
+            while (caps) {
+                int t = popLsb(caps);
+                if (t / 8 == promoRank) { for (int pr = QUEEN; pr >= KNIGHT; pr--) ml.add(from, t, F_CAPTURE, pr); }
+                else ml.add(from, t, F_CAPTURE);
+            }
+            if (ep >= 0 && (pawnAtt[us][from] & bit(ep))) ml.add(from, ep, F_EP);
+        }
+
+        auto emitMoves = [&](int from, U64 targets) {
+            while (targets) {
+                int t = popLsb(targets);
+                ml.add(from, t, (occ[them] & bit(t)) ? F_CAPTURE : 0);
+            }
+        };
+        U64 b;
+        b = pc[us][KNIGHT]; while (b) { int s = popLsb(b); emitMoves(s, knightAtt[s] & notOwn); }
+        b = pc[us][BISHOP]; while (b) { int s = popLsb(b); emitMoves(s, bishopAtt(s, all) & notOwn); }
+        b = pc[us][ROOK];   while (b) { int s = popLsb(b); emitMoves(s, rookAtt(s, all) & notOwn); }
+        b = pc[us][QUEEN];  while (b) { int s = popLsb(b); emitMoves(s, (bishopAtt(s, all) | rookAtt(s, all)) & notOwn); }
+        b = pc[us][KING];   while (b) { int s = popLsb(b); emitMoves(s, kingAtt[s] & notOwn); }
+
+        // Castling (rights imply king and rook are on their home squares)
+        int base = us == WHITE ? 0 : 56;
+        int kRight = us == WHITE ? WK : BK, qRight = us == WHITE ? WQ : BQ;
+        if (!capsOnly && (castling & (kRight | qRight))) {
+            if (!attacked(base + 4, them)) {
+                if ((castling & kRight) && !(all & (bit(base + 5) | bit(base + 6))) &&
+                    !attacked(base + 5, them) && !attacked(base + 6, them))
+                    ml.add(base + 4, base + 6, F_CASTLE);
+                if ((castling & qRight) && !(all & (bit(base + 1) | bit(base + 2) | bit(base + 3))) &&
+                    !attacked(base + 3, them) && !attacked(base + 2, them))
+                    ml.add(base + 4, base + 2, F_CASTLE);
+            }
+        }
+    }
+
+    void genLegal(MoveList& out) const {
+        MoveList ps;
+        genPseudo(ps);
+        for (int i = 0; i < ps.n; i++) {
+            Board c = *this;
+            c.make(ps.m[i]);
+            if (!c.inCheck(stm)) out.m[out.n++] = ps.m[i];
+        }
+    }
+};
+
+// Is `m` exactly a move that Board::genPseudo would generate in `b` (same from/to/promo AND the same flags)?
+// Used to trust a transposition-table move before any move generation: a stale or colliding entry must never reach
+// Board::make(), which relies on the flags. Legality (own king in check) is still tested by the caller.
+bool isPseudoLegal(const Board& b, const Move& m) {
+    if (m.from >= 64 || m.to >= 64 || m.from == m.to) return false;
+    const int us = b.stm, them = us ^ 1;
+    const U64 fromBit = bit(m.from), toBit = bit(m.to);
+    if (!(b.occ[us] & fromBit) || (b.occ[us] & toBit)) return false;
+    const int p = b.mb[m.from];
+    const bool enemyAtTo = (b.occ[them] & toBit) != 0;
+    if (p == PAWN) {
+        const int up = us == WHITE ? 8 : -8;
+        const int startRank = us == WHITE ? 1 : 6, promoRank = us == WHITE ? 7 : 0;
+        const bool promoting = m.to / 8 == promoRank;
+        if (promoting ? (m.promo < KNIGHT || m.promo > QUEEN) : m.promo != 0) return false;
+        const int delta = (int)m.to - (int)m.from;
+        if (delta == up) return !(b.all & toBit) && m.flags == 0;
+        if (delta == 2 * up)
+            return m.from / 8 == startRank && !(b.all & (bit(m.from + up) | toBit)) && m.flags == F_DOUBLE;
+        if (pawnAtt[us][m.from] & toBit) {
+            if (m.flags == F_EP) return b.ep == (int)m.to;
+            return m.flags == F_CAPTURE && enemyAtTo;
+        }
+        return false;
+    }
+    if (p == NO_PIECE || m.promo) return false;
+    U64 att;
+    switch (p) {
+        case KNIGHT: att = knightAtt[m.from]; break;
+        case BISHOP: att = bishopAtt(m.from, b.all); break;
+        case ROOK:   att = rookAtt(m.from, b.all); break;
+        case QUEEN:  att = bishopAtt(m.from, b.all) | rookAtt(m.from, b.all); break;
+        default: {   // KING
+            if (m.flags == F_CASTLE) {
+                const int base = us == WHITE ? 0 : 56;
+                const int kRight = us == WHITE ? WK : BK, qRight = us == WHITE ? WQ : BQ;
+                if (m.from != base + 4 || b.attacked(base + 4, them)) return false;
+                if (m.to == base + 6)
+                    return (b.castling & kRight) && !(b.all & (bit(base + 5) | bit(base + 6))) &&
+                           !b.attacked(base + 5, them) && !b.attacked(base + 6, them);
+                if (m.to == base + 2)
+                    return (b.castling & qRight) && !(b.all & (bit(base + 1) | bit(base + 2) | bit(base + 3))) &&
+                           !b.attacked(base + 3, them) && !b.attacked(base + 2, them);
+                return false;
+            }
+            att = kingAtt[m.from];
+        }
+    }
+    return (att & toBit) && m.flags == (enemyAtTo ? F_CAPTURE : 0);
+}
+
+bool hasSyzygyDtzFiles(const std::string& path) {
+#ifdef _WIN32
+    const char pathSeparator = ';';
+#else
+    const char pathSeparator = ':';
+#endif
+    std::istringstream paths(path);
+    std::string directory;
+    while (std::getline(paths, directory, pathSeparator)) {
+        std::error_code error;
+        std::filesystem::directory_iterator entry(directory, error), end;
+        while (!error && entry != end) {
+            if (entry->path().extension() == ".rtbz") return true;
+            entry.increment(error);
+        }
+    }
+    return false;
+}
+
+bool configureSyzygy(const std::string& path, std::string& info) {
+    std::lock_guard<std::mutex> lock(g_syzygyMutex);
+    if (!tb_init(path.c_str())) {
+        g_syzygyPath.clear();
+        g_syzygyLargest = 0;
+        g_syzygyHasDtz = false;
+        info = "Syzygy initialization failed";
+        return false;
+    }
+    g_syzygyPath = path;
+    g_syzygyLargest = path.empty() ? 0 : TB_LARGEST;
+    g_syzygyHasDtz = g_syzygyLargest && hasSyzygyDtzFiles(path);
+    if (path.empty()) info = "Syzygy disabled";
+    else if (!g_syzygyLargest) info = "Syzygy path loaded, no tablebase files found";
+    else if (!g_syzygyHasDtz) info = "Syzygy WDL loaded, no DTZ files found; root probing disabled";
+    else info = "Syzygy loaded up to " + std::to_string(g_syzygyLargest) + " pieces";
+    return true;
+}
+
+bool mapSyzygyRootMove(const Board& b, unsigned result, Move& best) {
+    if (result == TB_RESULT_FAILED || result == TB_RESULT_CHECKMATE ||
+        result == TB_RESULT_STALEMATE)
+        return false;
+
+    const unsigned from = TB_GET_FROM(result), to = TB_GET_TO(result);
+    int promotion = 0;
+    switch (TB_GET_PROMOTES(result)) {
+        case TB_PROMOTES_QUEEN: promotion = QUEEN; break;
+        case TB_PROMOTES_ROOK: promotion = ROOK; break;
+        case TB_PROMOTES_BISHOP: promotion = BISHOP; break;
+        case TB_PROMOTES_KNIGHT: promotion = KNIGHT; break;
+        default: break;
+    }
+    const bool enPassant = TB_GET_EP(result) != 0;
+    MoveList legal;
+    b.genLegal(legal);
+    for (int i = 0; i < legal.n; i++) {
+        const Move& move = legal.m[i];
+        if (move.from == from && move.to == to && move.promo == promotion &&
+            ((move.flags & F_EP) != 0) == enPassant) {
+            best = move;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool probeSyzygyRoot(const Board& b, Move& best, unsigned& wdl) {
+    if (g_syzygyPath.empty() || !g_syzygyLargest || !g_syzygyHasDtz || g_syzygyProbeLimit <= 0 ||
+        b.castling != 0 || b.half >= 100 ||
+        (int)popcount(b.all) > std::min((int)g_syzygyLargest, g_syzygyProbeLimit))
+        return false;
+
+    std::lock_guard<std::mutex> lock(g_syzygyMutex);
+    const unsigned result = tb_probe_root(
+        b.occ[WHITE], b.occ[BLACK],
+        b.pc[WHITE][KING] | b.pc[BLACK][KING],
+        b.pc[WHITE][QUEEN] | b.pc[BLACK][QUEEN],
+        b.pc[WHITE][ROOK] | b.pc[BLACK][ROOK],
+        b.pc[WHITE][BISHOP] | b.pc[BLACK][BISHOP],
+        b.pc[WHITE][KNIGHT] | b.pc[BLACK][KNIGHT],
+        b.pc[WHITE][PAWN] | b.pc[BLACK][PAWN],
+        (unsigned)b.half, b.castling, b.ep < 0 ? 0U : (unsigned)b.ep, b.stm == WHITE, nullptr);
+    if (!mapSyzygyRootMove(b, result, best)) return false;
+    wdl = TB_GET_WDL(result);
+    return true;
+}
+
+// In-tree WDL probe range: are tablebases loaded and does the position have few enough pieces?
+inline bool syzygyInRange(const Board& b) {
+    return g_syzygyLargest != 0 && g_syzygyProbeLimit > 0 &&
+           popcount(b.all) <= std::min((int)g_syzygyLargest, g_syzygyProbeLimit);
+}
+// WDL from the side to move's view (TB_LOSS .. TB_WIN) or TB_RESULT_FAILED. Fathom's WDL probe is thread safe, so
+// search threads call it without taking g_syzygyMutex (that mutex only guards tb_init / the root probe).
+// Fathom requires castling == 0 and rule50 == 0: callers decide what a non-zero halfmove clock means for them.
+inline unsigned probeSyzygyWdl(const Board& b) {
+    if (b.castling != 0) return TB_RESULT_FAILED;
+    return tb_probe_wdl(
+        b.occ[WHITE], b.occ[BLACK],
+        b.pc[WHITE][KING] | b.pc[BLACK][KING],
+        b.pc[WHITE][QUEEN] | b.pc[BLACK][QUEEN],
+        b.pc[WHITE][ROOK] | b.pc[BLACK][ROOK],
+        b.pc[WHITE][BISHOP] | b.pc[BLACK][BISHOP],
+        b.pc[WHITE][KNIGHT] | b.pc[BLACK][KNIGHT],
+        b.pc[WHITE][PAWN] | b.pc[BLACK][PAWN],
+        0U, 0U, b.ep < 0 ? 0U : (unsigned)b.ep, b.stm == WHITE);
+}
+
+// ---------- Static exchange evaluation ----------
+// Material outcome (centipawns, from the mover's view) of the full capture sequence on m.to.
+const int SEE_VAL[7] = {100, 320, 330, 500, 900, 20000, 0};
+int see(const Board& b, const Move& m) {
+    int to = m.to, from = m.from;
+    int victim = (m.flags & F_EP) ? PAWN : b.mb[to];
+    int gain[34], d = 0;
+    gain[0] = victim == NO_PIECE ? 0 : SEE_VAL[victim];
+    if (m.promo) gain[0] += SEE_VAL[m.promo] - SEE_VAL[PAWN];
+    int attPiece = m.promo ? m.promo : b.mb[from];
+    U64 o = b.all ^ bit(from);
+    if (m.flags & F_EP) o ^= bit(b.stm == WHITE ? to - 8 : to + 8);
+    U64 diag = b.pc[WHITE][BISHOP] | b.pc[BLACK][BISHOP] | b.pc[WHITE][QUEEN] | b.pc[BLACK][QUEEN];
+    U64 orth = b.pc[WHITE][ROOK] | b.pc[BLACK][ROOK] | b.pc[WHITE][QUEEN] | b.pc[BLACK][QUEEN];
+    U64 att = b.attackersTo(to, o) & o;
+    int side = b.stm ^ 1;
+    while (true) {
+        d++;
+        gain[d] = SEE_VAL[attPiece] - gain[d - 1];
+        if (std::max(-gain[d - 1], gain[d]) < 0) break;  // neither side can improve
+        U64 sideAtt = att & b.occ[side];
+        if (!sideAtt) break;
+        int p = PAWN;
+        while (!(sideAtt & b.pc[side][p])) p++;
+        if (p == KING && (att & b.occ[side ^ 1])) break;  // king can't capture into a defended square
+        U64 sq = sideAtt & b.pc[side][p];
+        sq &= -sq;
+        o ^= sq;
+        if (p == PAWN || p == BISHOP || p == QUEEN) att |= bishopAtt(to, o) & diag;
+        if (p == ROOK || p == QUEEN) att |= rookAtt(to, o) & orth;
+        att &= o;
+        attPiece = p;
+        side ^= 1;
+    }
+    while (--d) gain[d - 1] = -std::max(-gain[d - 1], gain[d]);
+    return gain[0];
+}
+
+// ---------- Perft ----------
+U64 perft(const Board& b, int depth) {
+    MoveList ml;
+    b.genLegal(ml);
+    if (depth == 1) return ml.n;
+    U64 nodes = 0;
+    for (int i = 0; i < ml.n; i++) {
+        Board c = b;
+        c.make(ml.m[i]);
+        nodes += perft(c, depth - 1);
+    }
+    return nodes;
+}
+
+// ---------- Evaluation ----------
+// Tables are written as you'd see the board: first row = rank 8, last row = rank 1
+// (from White's point of view). "Simplified Evaluation Function" by T. Michniewski.
+const int PIECE_VAL[6] = {100, 320, 330, 500, 900, 0};
+const int PST[5][64] = {
+    {  // pawn
+      0,  0,  0,  0,  0,  0,  0,  0,
+     50, 50, 50, 50, 50, 50, 50, 50,
+     10, 10, 20, 30, 30, 20, 10, 10,
+      5,  5, 10, 25, 25, 10,  5,  5,
+      0,  0,  0, 20, 20,  0,  0,  0,
+      5, -5,-10,  0,  0,-10, -5,  5,
+      5, 10, 10,-20,-20, 10, 10,  5,
+      0,  0,  0,  0,  0,  0,  0,  0},
+    {  // knight
+    -50,-40,-30,-30,-30,-30,-40,-50,
+    -40,-20,  0,  0,  0,  0,-20,-40,
+    -30,  0, 10, 15, 15, 10,  0,-30,
+    -30,  5, 15, 20, 20, 15,  5,-30,
+    -30,  0, 15, 20, 20, 15,  0,-30,
+    -30,  5, 10, 15, 15, 10,  5,-30,
+    -40,-20,  0,  5,  5,  0,-20,-40,
+    -50,-40,-30,-30,-30,-30,-40,-50},
+    {  // bishop
+    -20,-10,-10,-10,-10,-10,-10,-20,
+    -10,  0,  0,  0,  0,  0,  0,-10,
+    -10,  0,  5, 10, 10,  5,  0,-10,
+    -10,  5,  5, 10, 10,  5,  5,-10,
+    -10,  0, 10, 10, 10, 10,  0,-10,
+    -10, 10, 10, 10, 10, 10, 10,-10,
+    -10,  5,  0,  0,  0,  0,  5,-10,
+    -20,-10,-10,-10,-10,-10,-10,-20},
+    {  // rook
+      0,  0,  0,  0,  0,  0,  0,  0,
+      5, 10, 10, 10, 10, 10, 10,  5,
+     -5,  0,  0,  0,  0,  0,  0, -5,
+     -5,  0,  0,  0,  0,  0,  0, -5,
+     -5,  0,  0,  0,  0,  0,  0, -5,
+     -5,  0,  0,  0,  0,  0,  0, -5,
+     -5,  0,  0,  0,  0,  0,  0, -5,
+      0,  0,  0,  5,  5,  0,  0,  0},
+    {  // queen
+    -20,-10,-10, -5, -5,-10,-10,-20,
+    -10,  0,  0,  0,  0,  0,  0,-10,
+    -10,  0,  5,  5,  5,  5,  0,-10,
+     -5,  0,  5,  5,  5,  5,  0, -5,
+      0,  0,  5,  5,  5,  5,  0, -5,
+    -10,  5,  5,  5,  5,  5,  0,-10,
+    -10,  0,  5,  0,  0,  0,  0,-10,
+    -20,-10,-10, -5, -5,-10,-10,-20}};
+const int KING_MG[64] = {
+    -30,-40,-40,-50,-50,-40,-40,-30,
+    -30,-40,-40,-50,-50,-40,-40,-30,
+    -30,-40,-40,-50,-50,-40,-40,-30,
+    -30,-40,-40,-50,-50,-40,-40,-30,
+    -20,-30,-30,-40,-40,-30,-30,-20,
+    -10,-20,-20,-20,-20,-20,-20,-10,
+     20, 20,  0,  0,  0,  0, 20, 20,
+     20, 30, 10,  0,  0, 10, 30, 20};
+const int KING_EG[64] = {
+    -50,-40,-30,-20,-20,-30,-40,-50,
+    -30,-20,-10,  0,  0,-10,-20,-30,
+    -30,-10, 20, 30, 30, 20,-10,-30,
+    -30,-10, 30, 40, 40, 30,-10,-30,
+    -30,-10, 30, 40, 40, 30,-10,-30,
+    -30,-10, 20, 30, 30, 20,-10,-30,
+    -30,-30,  0,  0,  0,  0,-30,-30,
+    -50,-30,-30,-30,-30,-30,-30,-50};
+const int PHASE_W[6] = {0, 1, 1, 2, 4, 0};  // total = 24 at the start
+const int PASSED_BONUS[8] = {0, 5, 10, 20, 35, 60, 100, 0};  // by rank from the pawn's own side
+const int MOB_BASE[5] = {0, 4, 6, 7, 14};
+const int MOB_W[5]    = {0, 4, 4, 2, 1};
+
+// K vs K and K+single minor vs K cannot be won.
+bool insufficientMaterial(const Board& b) {
+    return !(b.pc[WHITE][PAWN] | b.pc[BLACK][PAWN] | b.pc[WHITE][ROOK] | b.pc[BLACK][ROOK] |
+             b.pc[WHITE][QUEEN] | b.pc[BLACK][QUEEN]) &&
+           popcount(b.pc[WHITE][KNIGHT] | b.pc[BLACK][KNIGHT] | b.pc[WHITE][BISHOP] | b.pc[BLACK][BISHOP]) <= 1;
+}
+
+int passedPawnRaceScore(const Board& b, bool accountDoublePush = false) {
+    static constexpr int BONUS[8] = {0, 0, 8, 16, 30, 50, 80, 0};
+    int phase = 0;
+    for (int c = 0; c < 2; c++)
+        for (int p = KNIGHT; p <= QUEEN; p++)
+            phase += PHASE_W[p] * popcount(b.pc[c][p]);
+    phase = std::min(phase, 24);
+
+    const int kingSq[2] = {lsb(b.pc[WHITE][KING]), lsb(b.pc[BLACK][KING])};
+    int score = 0;
+    for (int c = 0; c < 2; c++) {
+        U64 pawns = b.pc[c][PAWN];
+        const U64 enemyPawns = b.pc[c ^ 1][PAWN];
+        const U64 pawnAttacks = pawnAttacksBB(c, b.pc[c][PAWN]);
+        while (pawns) {
+            const int sq = popLsb(pawns);
+            if (passedMask[c][sq] & enemyPawns) continue;
+
+            const int rank = c == WHITE ? sq / 8 + 1 : 8 - sq / 8;
+            int bonus = BONUS[rank];
+            const int step = c == WHITE ? 8 : -8;
+            bool clearPath = true;
+            for (int next = sq + step; next >= 0 && next < 64; next += step) {
+                if (b.all & bit(next)) {
+                    clearPath = false;
+                    break;
+                }
+            }
+
+            if (clearPath) {
+                const int promoSq = (sq & 7) + (c == WHITE ? 56 : 0);
+                int movesToPromote = 8 - rank;
+                if (accountDoublePush && ((c == WHITE && rank == 2) || (c == BLACK && rank == 7)))
+                    movesToPromote--;
+                const auto distance = [](int a, int z) {
+                    return std::max(std::abs(a / 8 - z / 8), std::abs(a % 8 - z % 8));
+                };
+                const int enemyDistance = distance(kingSq[c ^ 1], promoSq);
+                const int ownDistance = distance(kingSq[c], promoSq);
+                if (enemyDistance <= movesToPromote + (b.stm == (c ^ 1) ? 1 : 0))
+                    bonus = bonus * 2 / 3;
+                else
+                    bonus += 12;
+                if (ownDistance <= movesToPromote) bonus += 8;
+            } else {
+                bonus = bonus * 2 / 3;
+            }
+
+            if (pawnAttacks & bit(sq)) bonus += 8;
+            bonus = bonus * (16 + (24 - phase) / 3) / 24;
+            score += c == WHITE ? bonus : -bonus;
+        }
+    }
+    return score;
+}
+
+int connectedPawnScore(const Board& b) {
+    static constexpr int BONUS[8] = {0, 0, 4, 6, 8, 10, 12, 0};
+    int score = 0;
+    for (int c = 0; c < 2; c++) {
+        const U64 pawns = b.pc[c][PAWN];
+        const U64 supported = pawnAttacksBB(c, pawns);
+        U64 remaining = pawns;
+        while (remaining) {
+            const int sq = popLsb(remaining);
+            const int rank = c == WHITE ? sq / 8 + 1 : 8 - sq / 8;
+            const U64 sameRank = 0xFFULL << (8 * (sq / 8));
+            const bool linked = (supported & bit(sq)) ||
+                                (pawns & adjFileMask[sq & 7] & sameRank);
+            if (linked) score += (c == WHITE ? 1 : -1) * BONUS[rank];
+        }
+    }
+    return score;
+}
+
+int xrayDefenseScore(const Board& b) {
+    static constexpr int DR[8] = {1, -1, 0, 0, 1, 1, -1, -1};
+    static constexpr int DF[8] = {0, 0, 1, -1, 1, -1, 1, -1};
+    int penalty[2][64] = {};
+
+    for (int attacker = 0; attacker < 2; attacker++) {
+        const int defender = attacker ^ 1;
+        U64 sliders = b.pc[attacker][BISHOP] | b.pc[attacker][ROOK] | b.pc[attacker][QUEEN];
+        while (sliders) {
+            const int from = popLsb(sliders);
+            const int piece = b.mb[from];
+            const int rank = from / 8, file = from % 8;
+            for (int dir = 0; dir < 8; dir++) {
+                const bool diagonal = dir >= 4;
+                if ((piece == BISHOP && !diagonal) || (piece == ROOK && diagonal)) continue;
+                int r = rank + DR[dir], f = file + DF[dir], blocker = -1;
+                while (r >= 0 && r < 8 && f >= 0 && f < 8) {
+                    const int sq = r * 8 + f;
+                    if (b.all & bit(sq)) {
+                        if (blocker < 0) {
+                            if (b.occ[attacker] & bit(sq)) break;
+                            blocker = sq;
+                        } else {
+                            if ((b.occ[defender] & bit(sq)) && (b.occ[defender] & bit(blocker))) {
+                                const int target = b.mb[sq], intervening = b.mb[blocker];
+                                int targetPenalty = 0;
+                                if (target == KING) {
+                                    targetPenalty = 8 + std::min(16, PIECE_VAL[intervening] / 25);
+                                } else if (target == QUEEN || target == ROOK) {
+                                    targetPenalty = std::min(36, std::max(0, PIECE_VAL[target] - PIECE_VAL[intervening]) / 18);
+                                }
+                                const int exposedSq = target == KING ? blocker : sq;
+                                penalty[defender][exposedSq] = std::max(penalty[defender][exposedSq], targetPenalty);
+                            }
+                            break;
+                        }
+                    }
+                    r += DR[dir];
+                    f += DF[dir];
+                }
+            }
+        }
+    }
+
+    int score = 0;
+    for (int c = 0; c < 2; c++) {
+        for (int sq = 0; sq < 64; sq++) score += (c == WHITE ? -1 : 1) * penalty[c][sq];
+    }
+    return score;
+}
+
+int passedPawnDefenseScore(const Board& b) {
+    static constexpr int BONUS[8] = {0, 0, 0, 8, 18, 32, 48, 0};
+    const int kingSq[2] = {lsb(b.pc[WHITE][KING]), lsb(b.pc[BLACK][KING])};
+    int score[2] = {0, 0};
+
+    for (int c = 0; c < 2; c++) {
+        const int defender = c ^ 1;
+        U64 pawns = b.pc[c][PAWN];
+        const U64 enemyPawns = b.pc[defender][PAWN];
+        while (pawns) {
+            const int sq = popLsb(pawns);
+            if (passedMask[c][sq] & enemyPawns) continue;
+
+            const int rank = c == WHITE ? sq / 8 + 1 : 8 - sq / 8;
+            if (rank < 4 || rank > 7) continue;
+
+            const int step = c == WHITE ? 8 : -8;
+            int blockSq = -1, movesToBlock = 0;
+            bool clearPath = true;
+            for (int next = sq + step; next >= 0 && next < 64; next += step) {
+                movesToBlock++;
+                if (b.all & bit(next)) {
+                    clearPath = false;
+                    blockSq = next;
+                    break;
+                }
+            }
+
+            if (!clearPath) {
+                if ((b.occ[defender] & bit(blockSq)) && b.mb[blockSq] != KING)
+                    score[defender] += 12 + (rank - 4) * 4;
+                continue;
+            }
+
+            int bonus = BONUS[rank];
+            const int promoSq = (sq & 7) + (c == WHITE ? 56 : 0);
+            const auto distance = [](int a, int z) {
+                return std::max(std::abs(a / 8 - z / 8), std::abs(a % 8 - z % 8));
+            };
+
+            int kingIntercept = 99;
+            for (int next = sq + step; next >= 0 && next < 64; next += step) {
+                const int pawnMoves = c == WHITE ? next / 8 - sq / 8 : sq / 8 - next / 8;
+                if (distance(kingSq[defender], next) <= pawnMoves + (b.stm == defender ? 1 : 0))
+                    kingIntercept = std::min(kingIntercept, pawnMoves);
+            }
+            if (kingIntercept < 99) bonus = bonus * 2 / 3;
+            if (distance(kingSq[defender], promoSq) <= 8 - rank + (b.stm == defender ? 1 : 0))
+                bonus = bonus * 2 / 3;
+
+            const int pushSq = sq + step;
+            if (pushSq >= 0 && pushSq < 64) {
+                const U64 attackers = b.attackersTo(pushSq, b.all) & b.occ[defender];
+                const U64 supporters = b.attackersTo(pushSq, b.all) & b.occ[c];
+                if (attackers && popcount(attackers) >= popcount(supporters))
+                    bonus = bonus * 2 / 3;
+            }
+            score[c] += bonus;
+        }
+    }
+    return score[WHITE] - score[BLACK];
+}
+
+extern int g_feat;
+
+// The x-ray / pin loops are expensive and the net already sees pins and batteries, so they only run for the
+// handcrafted evaluation; the (cheaper) passed-pawn blockability term stays available for both.
+int tacticalDefenseScore(const Board& b) {
+    int score = 0;
+    if (!g_useNNUE && (g_feat & 16384)) score += xrayDefenseScore(b);
+    if (g_feat & 32768) score += passedPawnDefenseScore(b);
+    return score;
+}
+
+// Score in centipawns from the side-to-move's point of view.
+int evaluateHCE(const Board& b) {
+    if (insufficientMaterial(b)) return 0;
+    int score[2] = {0, 0}, passedScore[2] = {0, 0};
+    int phase = 0;
+    const U64 pawnAtk[2] = {pawnAttacksBB(WHITE, b.pc[WHITE][PAWN]), pawnAttacksBB(BLACK, b.pc[BLACK][PAWN])};
+    for (int c = 0; c < 2; c++) {
+        const int them = c ^ 1;
+        const U64 ownPawns = b.pc[c][PAWN], oppPawns = b.pc[them][PAWN];
+        const U64 mobArea = ~b.occ[c] & ~pawnAtk[them];
+        for (int p = 0; p < 5; p++) {
+            U64 bb = b.pc[c][p];
+            phase += PHASE_W[p] * popcount(bb);
+            while (bb) {
+                int s = popLsb(bb);
+                int idx = (c == WHITE) ? (s ^ 56) : s;  // mirror so tables read from each side's view
+                score[c] += PIECE_VAL[p] + PST[p][idx];
+                if (p == PAWN) {
+                    int rel = (c == WHITE) ? s / 8 : 7 - s / 8;
+                    if (!(passedMask[c][s] & oppPawns)) passedScore[c] += PASSED_BONUS[rel];
+                    if (!(adjFileMask[s & 7] & ownPawns)) score[c] -= 12;  // isolated
+                } else if (p != KING) {
+                    U64 att = p == KNIGHT ? knightAtt[s]
+                            : p == BISHOP ? bishopAtt(s, b.all)
+                            : p == ROOK   ? rookAtt(s, b.all)
+                                          : (bishopAtt(s, b.all) | rookAtt(s, b.all));
+                    score[c] += MOB_W[p] * (popcount(att & mobArea) - MOB_BASE[p]);
+                    if (p == ROOK && !(ownPawns & fileMask[s & 7]))
+                        score[c] += (oppPawns & fileMask[s & 7]) ? 10 : 20;  // semi-open / open file
+                }
+            }
+        }
+        for (int f = 0; f < 8; f++) {
+            int n = popcount(ownPawns & fileMask[f]);
+            if (n > 1) score[c] -= 10 * (n - 1);  // doubled pawns
+        }
+        if (popcount(b.pc[c][BISHOP]) >= 2) score[c] += 30;  // bishop pair
+    }
+    phase = std::min(phase, 24);
+    for (int c = 0; c < 2; c++) {
+        int s = lsb(b.pc[c][KING]);
+        int idx = (c == WHITE) ? (s ^ 56) : s;
+        score[c] += (KING_MG[idx] * phase + KING_EG[idx] * (24 - phase)) / 24;
+        score[c] += passedScore[c] * (30 - phase) / 30;                               // passers matter more late
+        score[c] += popcount(shieldMask[c][s] & b.pc[c][PAWN]) * 8 * phase / 24;     // pawn shield matters early
+    }
+    int v = score[WHITE] - score[BLACK] + (b.stm == WHITE ? 8 : -8);  // small tempo bonus
+    return b.stm == WHITE ? v : -v;
+}
+
+
+// ---------- NNUE inference ----------
+// BCNN uses the legacy shared 768 -> H -> 1 network with incremental search accumulators.
+// LCNNUE01 uses eight king buckets and eight piece-count output buckets; both perspectives are rebuilt from scratch
+// at each evaluation until incremental updates for that format are implemented.
+//   .bin version 1: activation = clamp(acc, 0, QA)                 (CReLU)
+//   .bin version 2: activation = clamp(acc, 0, QA)^2 / QA          (SCReLU, integer division like `//` in the trainer)
+// Both keep activations in [0, QA], so the output layer is a plain int32 dot product (see the bound check in loadNNUE).
+
+std::string g_nnueError;  // reason of the last failed loadNNUE()
+
+bool readLE16(std::istream& f, int16_t& value) {
+    unsigned char bytes[2];
+    f.read((char*)bytes, sizeof bytes);
+    if (!f) return false;
+    const uint16_t raw = (uint16_t)bytes[0] | ((uint16_t)bytes[1] << 8);
+    value = (int16_t)(raw < 0x8000 ? raw : (int32_t)raw - 0x10000);
+    return true;
+}
+
+bool readLE32(std::istream& f, int32_t& value) {
+    unsigned char bytes[4];
+    f.read((char*)bytes, sizeof bytes);
+    if (!f) return false;
+    const uint32_t raw = (uint32_t)bytes[0] | ((uint32_t)bytes[1] << 8) |
+                         ((uint32_t)bytes[2] << 16) | ((uint32_t)bytes[3] << 24);
+    value = raw < 0x80000000U ? (int32_t)raw : (int32_t)((int64_t)raw - 0x100000000LL);
+    return true;
+}
+
+bool readLE16Vector(std::istream& f, std::vector<int16_t>& values, size_t count) {
+    values.resize(count);
+    for (size_t i = 0; i < count; i++)
+        if (!readLE16(f, values[i])) return false;
+    return true;
+}
+
+bool loadNNUE768(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) { g_nnueError = "cannot open file"; return false; }
+    char magic[8];
+    int32_t hdr[7];
+    f.read(magic, sizeof magic);
+    for (int32_t& value : hdr)
+        if (!readLE32(f, value)) { g_nnueError = "truncated header"; return false; }
+    if (!f || std::memcmp(magic, "NNUE768\0", sizeof magic) != 0) {
+        g_nnueError = "bad NNUE768 magic";
+        return false;
+    }
+    if (hdr[0] != 1 || hdr[1] != 512 || hdr[2] != 32 || hdr[3] != 32 ||
+        hdr[4] != NN_QA || hdr[5] != 64 || hdr[6] != 400) {
+        g_nnueError = "unsupported NNUE768 dimensions or quantisation constants";
+        return false;
+    }
+    const std::streamoff expected = 8 + 7 * 4 +
+        2LL * (768 * 512 + 512) + 32LL * 1024 + 4LL * 32 +
+        32LL * 32 + 4LL * 32 + 32 + 4;
+    f.seekg(0, std::ios::end);
+    if (f.tellg() != expected) { g_nnueError = "unexpected NNUE768 file size"; return false; }
+    f.seekg(8 + 7 * 4, std::ios::beg);
+
+    NNUE768 n;
+    n.ftW.resize(768 * 512);
+    n.ftB.resize(512);
+    n.l1W.resize(32 * 1024);
+    n.l1B.resize(32);
+    n.l2W.resize(32 * 32);
+    n.l2B.resize(32);
+    n.outW.resize(32);
+    if (!readLE16Vector(f, n.ftW, n.ftW.size()) ||
+        !readLE16Vector(f, n.ftB, n.ftB.size())) {
+        g_nnueError = "truncated NNUE768 feature weights";
+        return false;
+    }
+    auto readBytes = [&](std::vector<int8_t>& values) {
+        f.read(reinterpret_cast<char*>(values.data()), (std::streamsize)values.size());
+        return (bool)f;
+    };
+    auto readBiases = [&](std::vector<int32_t>& values) {
+        for (int32_t& value : values)
+            if (!readLE32(f, value)) return false;
+        return true;
+    };
+    if (!readBytes(n.l1W) || !readBiases(n.l1B) ||
+        !readBytes(n.l2W) || !readBiases(n.l2B) ||
+        !readBytes(n.outW) || !readLE32(f, n.outB) ||
+        f.peek() != std::char_traits<char>::eof()) {
+        g_nnueError = "truncated or malformed NNUE768 weights";
+        return false;
+    }
+
+    g_nnue768 = std::move(n);
+    g_nnue = NNUE();
+    g_bucketedNNUE = BucketedNNUE();
+    g_useBucketedNNUE = false;
+    g_useNNUE768 = true;
+    g_useNNUE = true;
+    g_nnGen++;
+    g_nnueInfo = "NNUE loaded: " + path + " (hidden 512, NNUE768 layers 32/32)";
+    g_nnueError.clear();
+    return true;
+}
+
+bool loadBucketedNNUE(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) { g_nnueError = "cannot open file"; return false; }
+    char magic[8];
+    int32_t hdr[6];
+    f.read(magic, sizeof magic);
+    for (int32_t& value : hdr)
+        if (!readLE32(f, value)) { g_nnueError = "truncated header"; return false; }
+    if (!f || std::memcmp(magic, "LCNNUE01", 8) != 0) {
+        g_nnueError = "bad LCNNUE01 magic";
+        return false;
+    }
+    if (hdr[0] != NN_BUCKETS || hdr[1] < 1 || hdr[1] > NN_MAXH ||
+        hdr[2] != NN_OUTPUT_BUCKETS || hdr[3] != NN_QA || hdr[4] != 64 || hdr[5] != 400) {
+        g_nnueError = "unsupported LCNNUE01 dimensions or quantisation constants";
+        return false;
+    }
+    const int h = hdr[1];
+    const std::streamoff expected = 8 + 6 * 4 +
+        2LL * ((int64_t)NN_BUCKETS * 768 * h + h + (int64_t)NN_OUTPUT_BUCKETS * 2 * h) +
+        4LL * NN_OUTPUT_BUCKETS;
+    f.seekg(0, std::ios::end);
+    if (f.tellg() != expected) { g_nnueError = "unexpected file size"; return false; }
+    f.seekg(8 + 6 * 4, std::ios::beg);
+
+    BucketedNNUE n;
+    n.h = h; n.qa = hdr[3]; n.qb = hdr[4]; n.scale = hdr[5];
+    if (!readLE16Vector(f, n.w1, (size_t)NN_BUCKETS * 768 * h) ||
+        !readLE16Vector(f, n.b1, h) ||
+        !readLE16Vector(f, n.outW, (size_t)NN_OUTPUT_BUCKETS * 2 * h)) {
+        g_nnueError = "truncated weights";
+        return false;
+    }
+    n.outBias.resize(NN_OUTPUT_BUCKETS);
+    for (int32_t& value : n.outBias)
+        if (!readLE32(f, value)) { g_nnueError = "truncated output biases"; return false; }
+    if (f.peek() != std::char_traits<char>::eof()) { g_nnueError = "unexpected trailing data"; return false; }
+
+    g_bucketedNNUE = std::move(n);
+    g_nnue = NNUE();
+    g_useBucketedNNUE = true;
+    g_useNNUE768 = false;
+    g_useNNUE = true;
+    g_nnGen++;
+    g_nnueInfo = "NNUE loaded: " + path + " (king buckets 8, hidden " + std::to_string(h) + ")";
+    g_nnueError.clear();
+    return true;
+}
+
+bool loadNNUE(const std::string& path) {
+    g_nnueError.clear();
+    {
+        std::ifstream probe(path, std::ios::binary);
+        if (!probe) { g_nnueError = "cannot open file"; return false; }
+        char magic[8] = {};
+        probe.read(magic, sizeof magic);
+        if (probe.gcount() == (std::streamsize)sizeof magic) {
+            if (std::memcmp(magic, "LCNNUE01", sizeof magic) == 0)
+                return loadBucketedNNUE(path);
+            if (std::memcmp(magic, "NNUE768\0", sizeof magic) == 0)
+                return loadNNUE768(path);
+        }
+    }
+    auto fail = [&](const char* why) { g_nnueError = why; return false; };
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return fail("cannot open file");
+    char magic[4];
+    int32_t hdr[5];
+    f.read(magic, 4);
+    f.read((char*)hdr, sizeof hdr);
+    if (!f || std::memcmp(magic, "BCNN", 4) != 0) return fail("bad magic");
+    if (hdr[0] != 1 && hdr[0] != 2) return fail("unsupported BCNN version (expected 1 = CReLU or 2 = SCReLU)");
+    if (hdr[1] < 1 || hdr[1] > NN_MAXH) return fail("hidden size out of range");
+    if (hdr[2] != NN_QA || hdr[3] != 64 || hdr[4] != 400) return fail("unsupported quantisation constants");
+    const std::streamoff expected = 4 + sizeof hdr + 2 * (768LL * hdr[1] + hdr[1] + 2LL * hdr[1]) + 4;
+    f.seekg(0, std::ios::end);
+    if (f.tellg() != expected) return fail("unexpected file size");
+    f.seekg(4 + sizeof hdr, std::ios::beg);
+    NNUE n;
+    n.version = hdr[0];
+    n.h = hdr[1]; n.qa = hdr[2]; n.qb = hdr[3]; n.scale = hdr[4];
+    n.w1.resize((size_t)768 * n.h); n.b1.resize(n.h); n.w2.resize((size_t)2 * n.h);
+    f.read((char*)n.w1.data(), n.w1.size() * 2);
+    f.read((char*)n.b1.data(), n.b1.size() * 2);
+    f.read((char*)n.w2.data(), n.w2.size() * 2);
+    f.read((char*)&n.b2, 4);
+    if (!f) return fail("truncated file");
+    // Overflow guards, so the int16 accumulators and the int32 dot product can never wrap for ANY file:
+    //  * output layer: every activation is in [0, QA], hence |sum| <= QA * sum|w2| must fit an int32 (with b2);
+    //  * accumulators: at most 32 pieces per side, so |b1| + 32 * max|w1| per hidden unit must fit an int16.
+    int64_t w2abs = 0;
+    for (int16_t w : n.w2) w2abs += std::abs((int)w);
+    if ((int64_t)NN_QA * w2abs + std::abs((int64_t)n.b2) > INT32_MAX) return fail("output weights too large (int32 overflow risk)");
+    for (int i = 0; i < n.h; i++) {
+        int mx = 0;
+        for (int ft = 0; ft < 768; ft++) mx = std::max(mx, std::abs((int)n.w1[(size_t)ft * n.h + i]));
+        if (std::abs((int)n.b1[i]) + 32 * mx > INT16_MAX) return fail("feature weights too large (int16 accumulator overflow risk)");
+    }
+    g_nnue = std::move(n);
+    g_bucketedNNUE = BucketedNNUE();
+    g_useBucketedNNUE = false;
+    g_useNNUE768 = false;
+    g_useNNUE = true;
+    g_nnGen++;
+    g_nnueInfo = "NNUE loaded: " + path + " (hidden " + std::to_string(g_nnue.h) + ", " +
+                 (g_nnue.version == 2 ? "SCReLU" : "CReLU") + ")";
+    return true;
+}
+
+// Dot product of one perspective's activations with its half of the output weights; int32, auto-vectorised.
+template <bool SCReLU>
+inline int32_t nnueDot(const int16_t* __restrict acc, const int16_t* __restrict w, int h) {
+    int32_t sum = 0;
+    for (int i = 0; i < h; i++) {
+        const int32_t x = acc[i];
+        const int32_t u = x < 0 ? 0 : (x > NN_QA ? NN_QA : x);
+        const int32_t a = SCReLU ? (u * u) / NN_QA : u;  // u*u >= 0, so truncation == the trainer's floor division
+        sum += a * (int32_t)w[i];
+    }
+    return sum;
+}
+
+// Output layer, shared by the incremental and the from-scratch paths. `us` = side to move's accumulator.
+// Truncating division (toward zero) matches np.trunc in the trainer.
+inline int nnueOut(const int16_t* us, const int16_t* them) {
+    const NNUE& n = g_nnue;
+    const int h = n.h;
+    const int16_t* w2 = n.w2.data();
+    int32_t dot;  // |dot| <= QA * sum|w2| < 2^31, guaranteed by loadNNUE
+    if (n.version == 2) dot = nnueDot<true>(us, w2, h) + nnueDot<true>(them, w2 + h, h);
+    else                dot = nnueDot<false>(us, w2, h) + nnueDot<false>(them, w2 + h, h);
+    const int64_t out = (int64_t)dot + n.b2;
+    const int64_t cp = out * n.scale / ((int64_t)n.qa * n.qb);
+    return (int)std::min<int64_t>(std::max<int64_t>(cp, -20000), 20000);
+}
+
+int bucketedNNUEEval(const Board& b) {
+    static constexpr int kingBucketTable[32] = {
+        0, 1, 2, 3, 4, 4, 5, 5,
+        6, 6, 7, 7, 6, 6, 7, 7,
+        6, 6, 7, 7, 6, 6, 7, 7,
+        6, 6, 7, 7, 6, 6, 7, 7
+    };
+    const BucketedNNUE& n = g_bucketedNNUE;
+    const int h = n.h;
+    alignas(64) int32_t acc[2 * NN_MAXH];
+    for (int persp = 0; persp < 2; persp++)
+        std::copy(n.b1.begin(), n.b1.end(), acc + (size_t)persp * h);
+
+    for (int persp = 0; persp < 2; persp++) {
+        int kingSq = lsb(b.pc[persp][KING]);
+        if (persp == BLACK) kingSq ^= 56;
+        const bool mirrorFiles = (kingSq & 7) >= 4;
+        if (mirrorFiles) kingSq ^= 7;
+        const int bucket = kingBucketTable[(kingSq / 8) * 4 + (kingSq & 7)];
+        int32_t* __restrict av = acc + (size_t)persp * h;
+        for (int color = 0; color < 2; color++)
+            for (int piece = 0; piece < 6; piece++) {
+                U64 pieces = b.pc[color][piece];
+                while (pieces) {
+                    int square = popLsb(pieces);
+                    if (persp == BLACK) square ^= 56;
+                    if (mirrorFiles) square ^= 7;
+                    const int relativePiece = (color == persp ? 0 : 6) + piece;
+                    const size_t feature = (size_t)bucket * 768 + relativePiece * 64 + square;
+                    const int16_t* __restrict row = n.w1.data() + feature * h;
+                    for (int i = 0; i < h; i++) av[i] += row[i];
+                }
+            }
+    }
+
+    const int pieceCount = popcount(b.all);
+    const int outputBucket = std::min(NN_OUTPUT_BUCKETS - 1, std::max(0, (pieceCount - 2) / 4));
+    const int us = b.stm, them = us ^ 1;
+    const int16_t* weights = n.outW.data() + (size_t)outputBucket * 2 * h;
+    int64_t sum = 0;
+    for (int i = 0; i < h; i++) {
+        const int32_t aUs = std::min(std::max(acc[(size_t)us * h + i], 0), n.qa);
+        const int32_t aThem = std::min(std::max(acc[(size_t)them * h + i], 0), n.qa);
+        sum += (int64_t)aUs * aUs * weights[i];
+        sum += (int64_t)aThem * aThem * weights[h + i];
+    }
+    const int64_t value = sum / n.qa + n.outBias[outputBucket];
+    return (int)(value * n.scale / ((int64_t)n.qa * n.qb));
+}
+
+int nnue768Eval(const Board& b) {
+    const NNUE768& n = g_nnue768;
+    alignas(64) int32_t ft[2][512];
+    for (int persp = 0; persp < 2; persp++) {
+        std::copy(n.ftB.begin(), n.ftB.end(), ft[persp]);
+        for (int color = 0; color < 2; color++)
+            for (int piece = 0; piece < 6; piece++) {
+                U64 pieces = b.pc[color][piece];
+                while (pieces) {
+                    int square = popLsb(pieces);
+                    if (persp == BLACK) square ^= 56;
+                    const int relativePiece = (color == persp ? 0 : 6) + piece;
+                    const size_t feature = (size_t)relativePiece * 64 + square;
+                    const int16_t* row = n.ftW.data() + feature * n.h;
+                    for (int i = 0; i < n.h; i++) ft[persp][i] += row[i];
+                }
+            }
+        for (int i = 0; i < n.h; i++)
+            ft[persp][i] = std::min(n.qa, std::max(0, ft[persp][i]));
+    }
+
+    alignas(64) int32_t input[1024];
+    std::copy(ft[b.stm], ft[b.stm] + n.h, input);
+    std::copy(ft[b.stm ^ 1], ft[b.stm ^ 1] + n.h, input + n.h);
+
+    int32_t hidden1[32];
+    for (int row = 0; row < n.l1; row++) {
+        int64_t sum = n.l1B[row];
+        const int8_t* weights = n.l1W.data() + (size_t)row * 1024;
+        for (int i = 0; i < 1024; i++) sum += (int64_t)weights[i] * input[i];
+        const int64_t activation = sum / n.qb;
+        hidden1[row] = (int32_t)std::min<int64_t>(n.qa, std::max<int64_t>(0, activation));
+    }
+
+    int32_t hidden2[32];
+    for (int row = 0; row < n.l2; row++) {
+        int64_t sum = n.l2B[row];
+        const int8_t* weights = n.l2W.data() + (size_t)row * n.l1;
+        for (int i = 0; i < n.l1; i++) sum += (int64_t)weights[i] * hidden1[i];
+        const int64_t activation = sum / n.qb;
+        hidden2[row] = (int32_t)std::min<int64_t>(n.qa, std::max<int64_t>(0, activation));
+    }
+
+    int64_t output = n.outB;
+    for (int i = 0; i < n.l2; i++) output += (int64_t)n.outW[i] * hidden2[i];
+    return (int)(output * n.scale / ((int64_t)n.qa * n.qb));
+}
+
+// ---------- NNUE accumulators ----------
+// The accumulators are NOT stored in Board (that made every copy-make bigger). They live on a per-ply stack in
+// Search and are computed lazily: only when a node really needs an evaluation, and then incrementally from the
+// parent's accumulator (parent board + move), falling back to a full refresh.
+struct Acc { alignas(64) int16_t v[2][NN_MAXH]; };
+inline int nnIdx(int c, int p, int sq, int persp) {
+    return ((c == persp ? 0 : 1) * 6 + p) * 64 + (persp == WHITE ? sq : (sq ^ 56));
+}
+void accRefresh(Acc& a, const Board& b) {  // rebuild both accumulators from the pieces on the board
+    const int h = g_nnue.h;
+    for (int persp = 0; persp < 2; persp++) {
+        int16_t* __restrict av = a.v[persp];
+        for (int i = 0; i < h; i++) av[i] = g_nnue.b1[i];
+        for (int c = 0; c < 2; c++)
+            for (int p = 0; p < 6; p++) {
+                U64 bb = b.pc[c][p];
+                while (bb) {
+                    const int16_t* __restrict row = &g_nnue.w1[(size_t)nnIdx(c, p, popLsb(bb), persp) * h];
+                    for (int i = 0; i < h; i++) av[i] = (int16_t)(av[i] + row[i]);
+                }
+            }
+    }
+}
+// dst = src + add[0] (+ add[1]) - sub[0] (- sub[1]): one pass, no intermediate copy, auto-vectorises cleanly.
+template <int NA, int NS>
+inline void accFused(const int16_t* __restrict src, int16_t* __restrict dst,
+                     const int16_t* const* ar, const int16_t* const* sr, int h) {
+    const int16_t* __restrict a0 = ar[0];
+    const int16_t* __restrict a1 = NA > 1 ? ar[1] : ar[0];
+    const int16_t* __restrict s0 = sr[0];
+    const int16_t* __restrict s1 = NS > 1 ? sr[1] : sr[0];
+    for (int i = 0; i < h; i++) {
+        int32_t x = (int32_t)src[i] + a0[i] - s0[i];
+        if (NA > 1) x += a1[i];
+        if (NS > 1) x -= s1[i];
+        dst[i] = (int16_t)x;
+    }
+}
+// Null move: the accumulators are identical to the parent's.
+inline void accCopy(const Acc& src, Acc& dst) {
+    const int h = g_nnue.h;
+    for (int persp = 0; persp < 2; persp++) {
+        const int16_t* __restrict s = src.v[persp];
+        int16_t* __restrict d = dst.v[persp];
+        for (int i = 0; i < h; i++) d[i] = s[i];
+    }
+}
+// `src` holds the parent's accumulators; `dst` receives the position after `m` (mirrors Board::make).
+void accCopyAndApply(const Acc& src, Acc& dst, const Board& par, const Move& m) {
+    const int h = g_nnue.h, us = par.stm, them = us ^ 1, p = par.mb[m.from];
+    int addP[2], addS[2], addSide[2], subP[2], subS[2], subSide[2], na = 0, ns = 0;
+    auto add = [&](int c, int pt, int sq) { addSide[na] = c; addP[na] = pt; addS[na] = sq; na++; };
+    auto sub = [&](int c, int pt, int sq) { subSide[ns] = c; subP[ns] = pt; subS[ns] = sq; ns++; };
+    if (m.flags & F_EP) sub(them, PAWN, us == WHITE ? m.to - 8 : m.to + 8);
+    else if (m.flags & F_CAPTURE) sub(them, par.mb[m.to], m.to);
+    sub(us, p, m.from);
+    add(us, m.promo ? m.promo : p, m.to);
+    if (m.flags & F_CASTLE) {
+        if (m.to > m.from) { sub(us, ROOK, m.to + 1); add(us, ROOK, m.to - 1); }
+        else               { sub(us, ROOK, m.to - 2); add(us, ROOK, m.to + 1); }
+    }
+    for (int persp = 0; persp < 2; persp++) {
+        const int16_t *ar[2] = {nullptr, nullptr}, *sr[2] = {nullptr, nullptr};
+        for (int k = 0; k < na; k++) ar[k] = &g_nnue.w1[(size_t)nnIdx(addSide[k], addP[k], addS[k], persp) * h];
+        for (int k = 0; k < ns; k++) sr[k] = &g_nnue.w1[(size_t)nnIdx(subSide[k], subP[k], subS[k], persp) * h];
+        const int16_t* s = src.v[persp];
+        int16_t* d = dst.v[persp];
+        if (na == 1 && ns == 1) accFused<1, 1>(s, d, ar, sr, h);
+        else if (na == 1 && ns == 2) accFused<1, 2>(s, d, ar, sr, h);
+        else accFused<2, 2>(s, d, ar, sr, h);  // castling (king + rook move)
+    }
+}
+
+// From-scratch evaluation (used by the CLI "eval" mode and as the reference in NNUE_CHECK builds).
+int nnueEvalFull(const Board& b) {
+    if (g_useNNUE768) return nnue768Eval(b);
+    if (g_useBucketedNNUE) return bucketedNNUEEval(b);
+    Acc t;
+    accRefresh(t, b);
+    return nnueOut(t.v[b.stm], t.v[b.stm ^ 1]);
+}
+int evaluate(const Board& b) {
+    if (insufficientMaterial(b)) return 0;
+    const int connected = (g_feat & 8192) ? connectedPawnScore(b) : 0;
+    const int defense = tacticalDefenseScore(b);
+    if (g_useNNUE)
+        return nnueEvalFull(b) +
+               (b.stm == WHITE ? passedPawnRaceScore(b, g_feat & 2048) : -passedPawnRaceScore(b, g_feat & 2048)) +
+               (b.stm == WHITE ? connected + defense : -connected - defense);
+    return evaluateHCE(b) + (b.stm == WHITE ? connected + defense : -connected - defense);
+}
+
+// ---------- Search ----------
+constexpr int INF = 32000, MATE = 31000, MAX_PLY = 100;
+std::atomic<bool> g_stop{false};  // set by the UCI thread to interrupt a running search
+
+// ---------- Transposition table ----------
+// Lock-free so that all search threads can share it: a slot is two 64-bit words {key ^ data, data}. A torn
+// write from another thread fails the XOR check, so a probe returns either a consistent entry or a miss.
+// The index is a multiply-shift, so any Hash size in MB is used in full (not just the next power of two).
+enum { TT_EXACT, TT_LOWER, TT_UPPER };
+struct TTEntry {  // decoded view of a slot
+    Move move;
+    int16_t score = 0;
+    int8_t depth = 0;
+    uint8_t gf = 0;  // (generation << 2) | flag
+};
+inline int toTT(int score, int ply) {  // mate scores are stored relative to the node
+    if (score >= MATE - MAX_PLY) return score + ply;
+    if (score <= -(MATE - MAX_PLY)) return score - ply;
+    return score;
+}
+inline int fromTT(int score, int ply) {
+    if (score >= MATE - MAX_PLY) return score - ply;
+    if (score <= -(MATE - MAX_PLY)) return score + ply;
+    return score;
+}
+struct TT {
+    struct Slot { std::atomic<U64> x{0}, d{0}; };
+    std::unique_ptr<Slot[]> t;
+    size_t n = 0;
+    std::atomic<uint8_t> gen{0};  // read by every search thread, bumped once per search
+    static U64 pack(const TTEntry& e) {
+        return (U64)e.move.from | ((U64)e.move.to << 8) | ((U64)e.move.promo << 16) | ((U64)e.move.flags << 24) |
+               ((U64)(uint16_t)e.score << 32) | ((U64)(uint8_t)e.depth << 48) | ((U64)e.gf << 56);
+    }
+    static TTEntry unpack(U64 d) {
+        TTEntry e;
+        e.move.from = (uint8_t)d; e.move.to = (uint8_t)(d >> 8); e.move.promo = (uint8_t)(d >> 16); e.move.flags = (uint8_t)(d >> 24);
+        e.score = (int16_t)(uint16_t)(d >> 32); e.depth = (int8_t)(uint8_t)(d >> 48); e.gf = (uint8_t)(d >> 56);
+        return e;
+    }
+    size_t idx(U64 key) const { return (size_t)(((unsigned __int128)key * n) >> 64); }
+    void resize(size_t mb) {
+        n = std::max<size_t>(1024, mb * 1024 * 1024 / sizeof(Slot));
+        t.reset(new Slot[n]);
+        gen.store(0, std::memory_order_relaxed);
+    }
+    void clear() {
+        for (size_t i = 0; i < n; i++) { t[i].x.store(0, std::memory_order_relaxed); t[i].d.store(0, std::memory_order_relaxed); }
+        gen.store(0, std::memory_order_relaxed);
+    }
+    void newSearch() { gen.store((gen.load(std::memory_order_relaxed) + 1) & 63, std::memory_order_relaxed); }
+    void prefetch(U64 key) const { __builtin_prefetch(&t[idx(key)]); }
+    bool probe(U64 key, TTEntry& out) const {
+        const Slot& s = t[idx(key)];
+        U64 d = s.d.load(std::memory_order_relaxed), x = s.x.load(std::memory_order_relaxed);
+        if ((x ^ d) != key) return false;
+        out = unpack(d);
+        return true;
+    }
+    void store(U64 key, const Move& m, int score, int depth, int flag) {
+        Slot& s = t[idx(key)];
+        U64 od = s.d.load(std::memory_order_relaxed), ox = s.x.load(std::memory_order_relaxed);
+        const U64 oldKey = ox ^ od;
+        const bool same = oldKey == key;
+        const TTEntry old = unpack(od);
+        const uint8_t g = gen.load(std::memory_order_relaxed);
+        // Don't let a shallow result evict a much deeper one that was stored during this search.
+        if (!same && oldKey != 0 && (old.gf >> 2) == g && depth + 4 < old.depth) return;
+        if (same && flag != TT_EXACT && depth + 2 < old.depth) return;
+        TTEntry e;
+        e.move = (m.from != m.to || !same) ? m : old.move;
+        e.score = (int16_t)score; e.depth = (int8_t)std::min(depth, 100);
+        e.gf = (uint8_t)((g << 2) | flag);
+        const U64 nd = pack(e);
+        s.d.store(nd, std::memory_order_relaxed);
+        s.x.store(key ^ nd, std::memory_order_relaxed);
+    }
+};
+
+inline bool sameMove(const Move& a, const Move& b) {
+    return a.from == b.from && a.to == b.to && a.promo == b.promo;
+}
+inline bool isQuiet(const Move& m) { return !(m.flags & (F_CAPTURE | F_EP)) && !m.promo; }
+
+// Search feature bits (UCI option "Features", env FEATURES for the CLI modes). 0 = exactly the v6 search.
+//   1 = "improving" flag (RFP / LMP / LMR)   2 = history-based LMR   4 = countermove ordering
+//   8 = transposition table in qsearch      16 = history & countermoves persist between moves of a game
+//  32 = continuation history (1 and 2 plies back)         64 = capture history
+// 128 = history pruning of quiet moves                   256 = singular extensions
+// 512 = cutNode-aware LMR                                1024 = dynamic time management
+// 2048 = account for the initial double push in clear passed-pawn races
+// 4096 = spend more of the available clock on the current move
+// 8192 = connected-pawn structure bonus
+// 16384 = x-ray exposure and absolute-pin penalties
+// 32768 = passed-pawn blockability and king-interception scoring
+// --- v09 search additions (on by default since FEAT_DEFAULT = 2047 + 65536 + 131072 + 262144 = 460799) ---
+// 65536 = static-eval correction history (indexed by pawn structure)
+// 131072 = use a compatible TT score instead of the static eval in RFP / null move / futility
+// 262144 = ProbCut (non-PV, depth >= 5)
+// (16384 = x-ray penalties is ignored while the NNUE is in use; set FEATURES=2047 to get the exact v08 search back.)
+constexpr int FEAT_DEFAULT = 460799;
+constexpr int FEAT_MAX = 1048575;
+int g_feat = FEAT_DEFAULT;
+int g_contempt = 0;
+
+constexpr int HIST_MAX = 16384;
+template <class T> inline void updateHist(T& h, int bonus) { h = (T)(h + bonus - (int)h * std::abs(bonus) / HIST_MAX); }
+
+// Lazy SMP: helper threads search the same position with their own heuristics but share the TT.
+std::atomic<bool> g_helperStop{false};
+std::atomic<U64> g_helperNodes{0};
+
+struct Search {
+    U64 nodes = 0, nodeLimit = ~0ULL;
+    bool stopped = false, verbose = true, isHelper = false;
+    bool rootMovesRestricted = false;
+    std::vector<Move> rootMoves;
+    int rootColor = WHITE;
+    int helperId = 0;
+    std::chrono::steady_clock::time_point t0;
+    double hardMs = 1e18;
+    std::vector<U64> keys;  // position keys: game history + current search path
+    TT ownTT;
+    TT* tt = &ownTT;        // helpers point this at the main search's table
+    Move killers[MAX_PLY + 2][2];
+    int hist[2][64][64];
+    int16_t contHist[6][64][6][64];  // [prev piece][prev to][piece][to]
+    int16_t capHist[6][64][6];       // [piece][to][victim]
+    int16_t corrHist[2][16384];      // eval correction in 1/16 cp: [side to move][pawn-structure hash]
+    Move counter[64][64];            // refutation of the opponent's previous move (indexed by its from/to)
+    int evalStack[MAX_PLY + 4];      // static eval per ply (-INF while in check): used for "improving"
+    int mvPiece[MAX_PLY + 4], mvTo[MAX_PLY + 4];  // piece / target square of the move made at each ply (NO_PIECE = null)
+    U64 rootNodes[64][64];           // nodes spent below each root move in the current iteration
+    int rootDepth = 0;
+    Move pv[MAX_PLY + 2][MAX_PLY + 2];
+    int pvLen[MAX_PLY + 2];
+    Move iterBest, pvMove;
+    struct AccNode { Acc acc; const Board* bd = nullptr; Move mv; bool isNull = false, valid = false; uint32_t gen = 0; };
+    AccNode ast[MAX_PLY + 8];  // lazily-built accumulator per ply
+    int rootBest = -INF;
+    int lastScore = 0;  // score (side-to-move view) of the last completed iteration
+    bool hasPv = false;
+
+    Search() { clearHeuristics(); }
+
+    double elapsedMs() const {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+    int drawScore(const Board& b) const {
+        return b.stm == rootColor ? g_contempt : -g_contempt;
+    }
+    void checkTime() {
+        if (isHelper) g_helperNodes.fetch_add(2048, std::memory_order_relaxed);
+        if (g_stop.load(std::memory_order_relaxed) || (isHelper && g_helperStop.load(std::memory_order_relaxed)) ||
+            nodes >= nodeLimit || elapsedMs() >= hardMs)
+            stopped = true;
+    }
+
+    void ensureAcc(int ply, const Board& b) {
+        AccNode& n = ast[ply];
+        if (n.valid && n.gen == g_nnGen) return;
+        if (ply > 0 && ast[ply - 1].bd) {
+            ensureAcc(ply - 1, *ast[ply - 1].bd);
+            const AccNode& p = ast[ply - 1];
+            if (n.isNull) accCopy(p.acc, n.acc);
+            else accCopyAndApply(p.acc, n.acc, *p.bd, n.mv);  // fused copy + delta, single pass
+        } else {
+            accRefresh(n.acc, b);
+        }
+        n.valid = true; n.gen = g_nnGen;
+    }
+    int eval(const Board& b, int ply) {
+        if (!g_useNNUE) {
+            const int connected = (g_feat & 8192) ? connectedPawnScore(b) : 0;
+            const int defense = tacticalDefenseScore(b);
+            return evaluateHCE(b) + (b.stm == WHITE ? connected + defense : -connected - defense);
+        }
+        if (insufficientMaterial(b)) return 0;
+        int nnueScore;
+        if (g_useBucketedNNUE || g_useNNUE768) {
+            nnueScore = nnueEvalFull(b);
+        } else {
+            ensureAcc(ply, b);
+#ifdef NNUE_CHECK
+            if (nnueOut(ast[ply].acc.v[b.stm], ast[ply].acc.v[b.stm ^ 1]) != nnueEvalFull(b)) {
+                std::cerr << "NNUE MISMATCH at ply " << ply << "\n";
+                std::abort();
+            }
+#endif
+            nnueScore = nnueOut(ast[ply].acc.v[b.stm], ast[ply].acc.v[b.stm ^ 1]);
+        }
+        const int passerScore = passedPawnRaceScore(b, g_feat & 2048);
+        const int connected = (g_feat & 8192) ? connectedPawnScore(b) : 0;
+        const int defense = tacticalDefenseScore(b);
+        return nnueScore + (b.stm == WHITE ? passerScore + connected + defense : -passerScore - connected - defense);
+    }
+    void setChild(int ply, const Move& m, bool isNull) {  // describe how ply+1 follows from ply
+        AccNode& c = ast[ply + 1];
+        c.valid = false; c.mv = m; c.isNull = isNull;
+    }
+
+    bool isRepetition(const Board& b) const {
+        int n = (int)keys.size();
+        for (int i = n - 3; i >= 0 && i >= n - 1 - b.half; i -= 2)
+            if (keys[i] == b.key) return true;
+        return false;
+    }
+
+    void clearHeuristics() {
+        std::fill(&hist[0][0][0], &hist[0][0][0] + 2 * 64 * 64, 0);
+        std::fill(&contHist[0][0][0][0], &contHist[0][0][0][0] + 6 * 64 * 6 * 64, (int16_t)0);
+        std::fill(&capHist[0][0][0], &capHist[0][0][0] + 6 * 64 * 6, (int16_t)0);
+        for (auto& row : counter) for (auto& mv : row) mv = Move();
+        std::fill(&corrHist[0][0], &corrHist[0][0] + 2 * 16384, (int16_t)0);
+    }
+
+    int scoreMove(const Board& b, const Move& m, int ply, const Move* tm = nullptr, const Move* cm = nullptr,
+                  const int16_t (*c1)[64] = nullptr, const int16_t (*c2)[64] = nullptr) const {
+        static const int ord[6] = {1, 3, 3, 5, 9, 10};
+        if (ply == 0 && hasPv && sameMove(m, pvMove)) return 3000000;
+        if (tm && sameMove(m, *tm)) return 2000000;
+        if (m.flags & (F_CAPTURE | F_EP)) {
+            int victim = (m.flags & F_EP) ? PAWN : b.mb[m.to];
+            int mover = b.mb[m.from];
+            int mvv = ord[victim] * 100 - ord[mover];
+            if (g_feat & 64) mvv += capHist[mover][m.to][victim] / 32;
+            // Winning/equal captures first; captures that lose material by SEE sort below all quiets.
+            bool good = m.promo || SEE_VAL[victim] >= SEE_VAL[mover] || see(b, m) >= 0;
+            return good ? 100000 + mvv + (m.promo ? 5000 : 0) : -100000 + mvv;
+        }
+        if (m.promo) return 90000 + m.promo;
+        if (sameMove(m, killers[ply][0])) return 80000;
+        if (sameMove(m, killers[ply][1])) return 79000;
+        if (cm && sameMove(m, *cm)) return 78000;
+        int s = hist[b.stm][m.from][m.to];
+        if (c1 || c2) {
+            const int p = b.mb[m.from];
+            if (c1) s += c1[p][m.to];
+            if (c2) s += c2[p][m.to];
+        }
+        return s;
+    }
+
+    static inline int pawnIdx(const Board& b) {
+        U64 k = (b.pc[WHITE][PAWN] * 0x9E3779B97F4A7C15ULL) ^ (b.pc[BLACK][PAWN] * 0xC2B2AE3D27D4EB4FULL);
+        k ^= k >> 31; k *= 0xD6E8FEB86659FD93ULL;
+        return (int)(k >> 50);
+    }
+
+    static void pickBest(MoveList& ml, int* sc, int i) {
+        int bi = i;
+        for (int j = i + 1; j < ml.n; j++) if (sc[j] > sc[bi]) bi = j;
+        std::swap(ml.m[i], ml.m[bi]);
+        std::swap(sc[i], sc[bi]);
+    }
+
+    // Quiescence: only look at captures/promotions so we don't evaluate mid-exchange.
+    int qsearch(const Board& b, int alpha, int beta, int ply) {
+        pvLen[ply] = ply;
+        ast[ply].bd = &b;
+        if ((nodes++ & 2047) == 0) checkTime();
+        if (stopped) return 0;
+        bool check = b.inCheck(b.stm);
+        if (ply > 0) {
+            if (isRepetition(b)) return drawScore(b);
+            if (b.half >= 100 && !check) return drawScore(b);
+        }
+        if (insufficientMaterial(b)) return drawScore(b);
+        if (ply >= MAX_PLY) {
+            MoveList legal;
+            b.genLegal(legal);
+            if (legal.n == 0) return check ? -MATE + ply : drawScore(b);
+            return eval(b, ply);
+        }
+        const int alphaOrig = alpha;
+        const bool isPv = beta - alpha > 1;
+        Move ttMove, bestMove;
+        bool hasTT = false;
+        if (g_feat & 8) {
+            TTEntry te;
+            if (tt->probe(b.key, te)) {
+                ttMove = te.move;
+                hasTT = ttMove.from != ttMove.to;
+                if (!isPv) {
+                    int s = fromTT(te.score, ply);
+                    int fl = te.gf & 3;
+                    if (fl == TT_EXACT || (fl == TT_LOWER && s >= beta) || (fl == TT_UPPER && s <= alpha)) return s;
+                }
+            }
+        }
+        int best = -INF;
+        if (!check) {
+            best = eval(b, ply);
+            if (best >= beta) return best;
+            if (best > alpha) alpha = best;
+        }
+        MoveList ml;
+        b.genPseudo(ml, !check);
+        int sc[256];
+        for (int i = 0; i < ml.n; i++) sc[i] = scoreMove(b, ml.m[i], ply, hasTT ? &ttMove : nullptr);
+        int legal = 0;
+        for (int i = 0; i < ml.n; i++) {
+            pickBest(ml, sc, i);
+            const Move& m = ml.m[i];
+            if (!check) {
+                if (sc[i] < 0) break;  // only losing captures remain
+                if (isQuiet(m)) continue;
+                int victim = (m.flags & F_EP) ? PAWN : b.mb[m.to];
+                if (!m.promo && best + PIECE_VAL[victim] + 200 <= alpha) continue;  // delta pruning
+            }
+            Board c = b;
+            c.make(m);
+            if (c.inCheck(b.stm)) continue;
+            legal++;
+            if (g_feat & 8) tt->prefetch(c.key);
+            setChild(ply, m, false);
+            keys.push_back(c.key);
+            int score = -qsearch(c, -beta, -alpha, ply + 1);
+            keys.pop_back();
+            if (stopped) return 0;
+            if (score > best) { best = score; bestMove = m; }
+            if (score > alpha) { alpha = score; if (alpha >= beta) break; }
+        }
+        if (legal == 0) {
+            if (check) return -MATE + ply;
+            // No capture was playable. Stalemate is only plausible in sparse positions, and checking it needs a full
+            // legal move generation (a board copy per move) at millions of leaves per second, so crowded positions
+            // simply return the stand-pat value; the main search detects stalemate at its own nodes.
+            if (popcount(b.all) <= 10) {
+                MoveList allMoves;
+                b.genLegal(allMoves);
+                if (allMoves.n == 0) return drawScore(b);
+            }
+        }
+        if (g_feat & 8) {
+            int flag = best <= alphaOrig ? TT_UPPER : best >= beta ? TT_LOWER : TT_EXACT;
+            tt->store(b.key, flag == TT_UPPER ? Move() : bestMove, toTT(best, ply), 0, flag);
+        }
+        return best;
+    }
+
+    // `excluded` (singular-extension verification search): that move is skipped and nothing is written to the TT.
+    int negamax(const Board& b, int depth, int alpha, int beta, int ply, bool canNull = true, const Move* prev = nullptr,
+                bool cutNode = false, Move excluded = Move()) {
+        pvLen[ply] = ply;
+        ast[ply].bd = &b;
+        if ((nodes++ & 2047) == 0) checkTime();
+        if (stopped) return 0;
+        const bool hasExcl = excluded.from != excluded.to;
+        bool check = b.inCheck(b.stm);
+        if (ply > 0) {
+            if (isRepetition(b)) return drawScore(b);
+            if (b.half >= 100 && !check) return drawScore(b);  // (in check the position might be mate: keep searching)
+        }
+        if (insufficientMaterial(b)) return drawScore(b);
+        if (ply >= MAX_PLY) {
+            MoveList legal;
+            b.genLegal(legal);
+            if (legal.n == 0) return check ? -MATE + ply : drawScore(b);
+            return eval(b, ply);
+        }
+        if (ply > 0) {  // mate distance pruning: can't do better than mating now / worse than being mated now
+            alpha = std::max(alpha, -MATE + ply);
+            beta = std::min(beta, MATE - ply - 1);
+            if (alpha >= beta) return alpha;
+        }
+        if (check) depth++;  // check extension
+        if (depth <= 0) return qsearch(b, alpha, beta, ply);
+
+        const int alphaOrig = alpha;
+        const bool isPv = beta - alpha > 1;
+        Move ttMove;
+        bool hasTT = false;
+        int ttScore = 0, ttDepth = -1, ttFlag = TT_UPPER;
+        bool ttHit = false;
+        {
+            TTEntry te;
+            if (tt->probe(b.key, te)) {
+                ttMove = te.move;
+                hasTT = ttMove.from != ttMove.to;
+                ttHit = true;
+                ttScore = fromTT(te.score, ply); ttDepth = te.depth; ttFlag = te.gf & 3;
+                if (!hasExcl && ply > 0 && !isPv && ttDepth >= depth) {
+                    if (ttFlag == TT_EXACT || (ttFlag == TT_LOWER && ttScore >= beta) || (ttFlag == TT_UPPER && ttScore <= alpha))
+                        return ttScore;
+                }
+            }
+        }
+        // In-tree Syzygy WDL probe. Only where the tables are exact for the game rules: the 50-move clock was just
+        // reset, no castling rights and no en-passant square (Fathom's WDL probe requires that). Cursed wins and
+        // blessed losses are draws at half == 0 because the 50-move rule is reached before the zeroing move.
+        if (!hasExcl && ply > 0 && !isPv && b.half == 0 && b.castling == 0 && b.ep < 0 && syzygyInRange(b)) {
+            const unsigned wdl = probeSyzygyWdl(b);
+            if (wdl != TB_RESULT_FAILED) {
+                const int tbScore = wdl == TB_WIN  ?  MATE - MAX_PLY - ply
+                                  : wdl == TB_LOSS ? -MATE + MAX_PLY + ply
+                                                   : drawScore(b);
+                tt->store(b.key, Move(), toTT(tbScore, ply), std::min(depth + 6, 100), TT_EXACT);
+                return tbScore;
+            }
+        }
+        // Internal iterative reduction: no hash move means this node is probably not important.
+        if (!hasTT && depth >= 4 && !check) depth--;
+
+        const bool noMate = beta < MATE - MAX_PLY && alpha > -(MATE - MAX_PLY);
+        int staticEval = check ? -INF : eval(b, ply);
+        if ((g_feat & 65536) && !check)
+            staticEval += std::max(-64, std::min(64, corrHist[b.stm][pawnIdx(b)] / 16));
+        evalStack[ply] = staticEval;
+        int pruneEval = staticEval;
+        if ((g_feat & 131072) && !check && ttHit && std::abs(ttScore) < MATE - MAX_PLY &&
+            (ttFlag == TT_EXACT || (ttFlag == TT_LOWER && ttScore > staticEval) || (ttFlag == TT_UPPER && ttScore < staticEval)))
+            pruneEval = ttScore;
+        const bool improving = (g_feat & 1) && !check && ply >= 2 && evalStack[ply - 2] != -INF && staticEval > evalStack[ply - 2];
+        if (!check && !isPv && noMate) {
+            // Reverse futility: static eval is far above beta at shallow depth -> assume fail-high.
+            if (depth <= 5 && pruneEval - 110 * depth + (improving ? 60 : 0) >= beta) return pruneEval;
+            // Null move: give the opponent a free move; if we still beat beta, prune.
+            if (canNull && !hasExcl && depth >= 3 && pruneEval >= beta && b.hasNonPawnMaterial(b.stm)) {
+                int R = 2 + depth / 4 + std::min(2, (pruneEval - beta) / 200);
+                Board c = b;
+                c.makeNull();
+                keys.push_back(c.key);
+                setChild(ply, Move(), true);
+                mvPiece[ply] = NO_PIECE; mvTo[ply] = 0;
+                int score = -negamax(c, depth - 1 - R, -beta, -beta + 1, ply + 1, false, nullptr, !cutNode);
+                keys.pop_back();
+                if (stopped) return 0;
+                if (score >= beta) return score >= MATE - MAX_PLY ? beta : score;
+            }
+        }
+
+        // ProbCut: a capture that still beats beta + margin in a reduced search will very likely beat beta at full depth.
+        if ((g_feat & 262144) && !hasExcl && !check && !isPv && noMate && depth >= 5 &&
+            !(ttHit && ttDepth >= depth - 3 && ttScore < beta + 200)) {
+            const int probBeta = beta + 200;
+            const int seeNeed = std::max(0, probBeta - staticEval);
+            MoveList pml;
+            b.genPseudo(pml, true);
+            int psc[256];
+            for (int i = 0; i < pml.n; i++) psc[i] = scoreMove(b, pml.m[i], ply, hasTT ? &ttMove : nullptr);
+            for (int i = 0; i < pml.n; i++) {
+                pickBest(pml, psc, i);
+                const Move pm = pml.m[i];
+                if (psc[i] < 0) break;  // only losing captures remain
+                if (isQuiet(pm)) continue;
+                if (see(b, pm) < seeNeed) continue;
+                Board pc = b;
+                pc.make(pm);
+                if (pc.inCheck(b.stm)) continue;
+                keys.push_back(pc.key);
+                tt->prefetch(pc.key);
+                setChild(ply, pm, false);
+                mvPiece[ply] = b.mb[pm.from]; mvTo[ply] = pm.to;
+                int ps = -qsearch(pc, -probBeta, -probBeta + 1, ply + 1);
+                if (!stopped && ps >= probBeta)
+                    ps = -negamax(pc, depth - 4, -probBeta, -probBeta + 1, ply + 1, true, &pm, !cutNode);
+                keys.pop_back();
+                if (stopped) return 0;
+                if (ps >= probBeta) {
+                    tt->store(b.key, pm, toTT(ps, ply), depth - 3, TT_LOWER);
+                    return ps - (probBeta - beta);
+                }
+            }
+        }
+
+        // Continuation-history tables of the moves 1 and 2 plies back (ours and the opponent's).
+        int16_t (*c1)[64] = nullptr;
+        int16_t (*c2)[64] = nullptr;
+        if (g_feat & 32) {
+            if (ply >= 1 && mvPiece[ply - 1] != NO_PIECE) c1 = contHist[mvPiece[ply - 1]][mvTo[ply - 1]];
+            if (ply >= 2 && mvPiece[ply - 2] != NO_PIECE) c2 = contHist[mvPiece[ply - 2]][mvTo[ply - 2]];
+        }
+
+        Move cmv;
+        bool hasCm = false;
+        if ((g_feat & 4) && prev) { cmv = counter[prev->from][prev->to]; hasCm = cmv.from != cmv.to; }
+
+        // Staged move generation: a hash move that is really a pseudo-legal move here is searched BEFORE the rest of the
+        // list is generated and scored (many nodes cut off on it, so generation and every see() call are skipped).
+        // The root keeps the full ordered list because the previous iteration's PV move has to come first there.
+        const bool ttPseudo = hasTT && isPseudoLegal(b, ttMove);
+        const bool staged = ttPseudo && ply > 0 && !(hasExcl && sameMove(ttMove, excluded));
+
+        MoveList ml;
+        int sc[256];
+        bool generated = false;
+        int firstIdx = 0;  // first index of the generated list that still has to be picked
+        auto generate = [&]() {
+            generated = true;
+            b.genPseudo(ml);
+            if (staged) {
+                // The hash move was already searched: park it at index 0 (swapped with whatever was there, exactly what
+                // best-first selection used to do with it) and neither score nor pick it again.
+                for (int k = 0; k < ml.n; k++)
+                    if (sameMove(ml.m[k], ttMove)) { std::swap(ml.m[0], ml.m[k]); break; }
+                firstIdx = 1;
+            }
+            const Move* orderTT = (ttPseudo && !staged) ? &ttMove : nullptr;
+            for (int k = firstIdx; k < ml.n; k++) sc[k] = scoreMove(b, ml.m[k], ply, orderTT, hasCm ? &cmv : nullptr, c1, c2);
+        };
+
+        const bool singularOK = !hasExcl && (g_feat & 256) && ply > 0 && ply < 2 * rootDepth && staged && depth >= 8 &&
+                                ttDepth >= depth - 3 && ttFlag != TT_UPPER && std::abs(ttScore) < MATE - MAX_PLY;
+
+        int best = -INF, legal = 0, nq = 0, nc = 0;
+        Move bestMove, quiets[64], capsTried[32];
+        for (int idx = staged ? -1 : 0;; idx++) {
+            Move m;
+            if (idx < 0) {
+                m = ttMove;  // stage 1: hash move, no generation yet
+            } else {
+                if (!generated) generate();  // stage 2: everything else, best-first
+                if (idx < firstIdx) idx = firstIdx;
+                if (idx >= ml.n) break;
+                pickBest(ml, sc, idx);
+                m = ml.m[idx];
+            }
+            if (ply == 0 && rootMovesRestricted &&
+                std::none_of(rootMoves.begin(), rootMoves.end(), [&](const Move& allowed) {
+                    return sameMove(m, allowed);
+                }))
+                continue;
+            if (hasExcl && sameMove(m, excluded)) continue;
+            Board c = b;
+            c.make(m);
+            if (c.inCheck(b.stm)) continue;  // illegal
+            legal++;
+            const bool quiet = isQuiet(m);
+            const bool capture = m.flags & (F_CAPTURE | F_EP);
+            const bool givesCheck = c.inCheck(c.stm);
+            const int mover = b.mb[m.from];
+            int hs = 0;  // history score of a quiet move
+            if (quiet) {
+                hs = hist[b.stm][m.from][m.to];
+                if (c1) hs += c1[mover][m.to];
+                if (c2) hs += c2[mover][m.to];
+            }
+
+            // Shallow-depth pruning (never before the first legal move, never in PV/check/mate-score nodes).
+            if (!isPv && !check && legal > 1 && best > -(MATE - MAX_PLY)) {
+                if (quiet && !givesCheck) {
+                    if (depth <= 3 && legal >= ((g_feat & 1) ? (improving ? 5 : 3) : 4) + depth * depth) continue;  // late move pruning
+                    if (depth <= 3 && pruneEval + 90 + 90 * depth <= alpha) continue;   // futility
+                    if ((g_feat & 128) && depth <= 4 && hs < -1800 * depth) continue;     // history pruning
+                } else if (!quiet && !givesCheck && !m.promo && depth <= 4 && see(b, m) < -80 * depth) {
+                    continue;                                                              // SEE pruning
+                }
+            }
+
+            // Singular extension: if every other move is clearly worse than the hash move, search it deeper.
+            int ext = 0;
+            if (singularOK && sameMove(m, ttMove)) {
+                const int sBeta = ttScore - 2 * depth;
+                const int s = negamax(b, (depth - 1) / 2, sBeta - 1, sBeta, ply, false, prev, cutNode, m);
+                if (stopped) return 0;
+                if (s < sBeta) ext = 1;
+                else if (sBeta >= beta) return sBeta;  // multi-cut: even without the hash move we beat beta
+                else if (ttScore >= beta) ext = -1;
+            }
+
+            keys.push_back(c.key);
+            tt->prefetch(c.key);
+            setChild(ply, m, false);
+            mvPiece[ply] = mover; mvTo[ply] = m.to;
+            const U64 nodesBefore = nodes;
+            int score;
+            const int newDepth = depth - 1 + ext;
+            if (legal == 1) {
+                score = -negamax(c, newDepth, -beta, -alpha, ply + 1, true, &m, isPv ? false : !cutNode);
+            } else {
+                // Late move reduction for quiet, non-checking moves, then PVS zero-window search.
+                int r = 0;
+                if (depth >= 3 && legal > 3 && !check && quiet && !givesCheck) {
+                    r = lmrTable[std::min(depth, 63)][std::min(legal, 63)];
+                    if (isPv) r--;
+                    if ((g_feat & 1) && !improving) r++;
+                    if (g_feat & 2) r -= std::max(-2, std::min(2, hs / 4096));
+                    if ((g_feat & 512) && cutNode) r++;
+                    r = std::max(0, std::min(r, newDepth - 1));
+                }
+                score = -negamax(c, newDepth - r, -alpha - 1, -alpha, ply + 1, true, &m, !cutNode);
+                if (score > alpha && r > 0) score = -negamax(c, newDepth, -alpha - 1, -alpha, ply + 1, true, &m, !cutNode);
+                if (score > alpha && score < beta) score = -negamax(c, newDepth, -beta, -alpha, ply + 1, true, &m, false);
+            }
+            keys.pop_back();
+            if (stopped) return 0;
+            if (ply == 0) rootNodes[m.from][m.to] += nodes - nodesBefore;
+            if (score > best) {
+                best = score; bestMove = m;
+                if (ply == 0) { iterBest = m; rootBest = score; }
+            }
+            if (score > alpha) {
+                alpha = score;
+                if (isPv) {  // copy the child's line below this move
+                    pv[ply][ply] = m;
+                    for (int j = ply + 1; j < pvLen[ply + 1]; j++) pv[ply][j] = pv[ply + 1][j];
+                    pvLen[ply] = std::max(ply + 1, pvLen[ply + 1]);
+                }
+                if (alpha >= beta) {
+                    const int bonus = std::min(depth * depth * 16, 1200);
+                    if (quiet) {
+                        if (!sameMove(killers[ply][0], m)) { killers[ply][1] = killers[ply][0]; killers[ply][0] = m; }
+                        if ((g_feat & 4) && prev) counter[prev->from][prev->to] = m;
+                        updateHist(hist[b.stm][m.from][m.to], bonus);
+                        for (int q = 0; q < nq; q++) updateHist(hist[b.stm][quiets[q].from][quiets[q].to], -bonus);
+                        if (c1) {
+                            updateHist(c1[mover][m.to], bonus);
+                            for (int q = 0; q < nq; q++) updateHist(c1[b.mb[quiets[q].from]][quiets[q].to], -bonus);
+                        }
+                        if (c2) {
+                            updateHist(c2[mover][m.to], bonus);
+                            for (int q = 0; q < nq; q++) updateHist(c2[b.mb[quiets[q].from]][quiets[q].to], -bonus);
+                        }
+                    }
+                    if (g_feat & 64) {
+                        if (capture) updateHist(capHist[mover][m.to][(m.flags & F_EP) ? PAWN : b.mb[m.to]], bonus);
+                        for (int q = 0; q < nc; q++)
+                            updateHist(capHist[b.mb[capsTried[q].from]][capsTried[q].to][(capsTried[q].flags & F_EP) ? PAWN : b.mb[capsTried[q].to]], -bonus);
+                    }
+                    break;
+                }
+            }
+            if (quiet && nq < 64) quiets[nq++] = m;
+            else if (capture && nc < 32) capsTried[nc++] = m;
+        }
+        if (legal == 0) return hasExcl ? alpha : (check ? -MATE + ply : drawScore(b));  // checkmate / stalemate
+        if (!hasExcl) {
+            int flag = best <= alphaOrig ? TT_UPPER : best >= beta ? TT_LOWER : TT_EXACT;
+            if ((g_feat & 65536) && !check && std::abs(best) < MATE - MAX_PLY &&
+                (bestMove.from == bestMove.to || isQuiet(bestMove)) &&
+                !(flag == TT_LOWER && best <= staticEval) && !(flag == TT_UPPER && best >= staticEval)) {
+                int16_t& e = corrHist[b.stm][pawnIdx(b)];
+                const int resid = std::max(-64, std::min(64, best - staticEval));
+                e = (int16_t)std::max(-1024, std::min(1024, (int)e + resid * std::min(depth, 12) / 4));
+            }
+            tt->store(b.key, flag == TT_UPPER ? Move() : bestMove, toTT(best, ply), depth, flag);
+        }
+        return best;
+    }
+
+    std::string pvString(const Move& first) const {
+        std::string s = moveStr(first);
+        for (int i = 1; i < pvLen[0]; i++) s += " " + moveStr(pv[0][i]);
+        return s;
+    }
+
+    // Iterative deepening with aspiration windows. Returns best move; (0,0) move if there are no legal moves.
+    Move think(const Board& root, int maxDepth, double softMs, double hardMsIn) {
+        rootColor = root.stm;
+        nodes = 0; stopped = false; hasPv = false; hardMs = hardMsIn; lastScore = 0;
+        if (g_feat & 16) {  // keep what was learned earlier in the game, but age it
+            for (int* p = &hist[0][0][0]; p != &hist[0][0][0] + 2 * 64 * 64; ++p) *p /= 2;
+            for (int16_t* p = &contHist[0][0][0][0]; p != &contHist[0][0][0][0] + 6 * 64 * 6 * 64; ++p) *p /= 2;
+            for (int16_t* p = &capHist[0][0][0]; p != &capHist[0][0][0] + 6 * 64 * 6; ++p) *p /= 2;
+        } else {
+            clearHeuristics();
+        }
+        for (int& e : evalStack) e = -INF;
+        for (int& p : mvPiece) p = NO_PIECE;
+        for (auto& k : killers) k[0] = k[1] = Move();
+        if (!isHelper) tt->newSearch();
+        t0 = std::chrono::steady_clock::now();
+        ast[0].valid = false;
+
+        MoveList legalMoves;
+        root.genLegal(legalMoves);
+        if (rootMovesRestricted) {
+            MoveList filtered;
+            for (int i = 0; i < legalMoves.n; i++) {
+                for (const Move& allowed : rootMoves) {
+                    if (sameMove(legalMoves.m[i], allowed)) {
+                        filtered.m[filtered.n++] = legalMoves.m[i];
+                        break;
+                    }
+                }
+            }
+            legalMoves = filtered;
+        }
+        if (legalMoves.n == 0) return Move();
+        if (!isHelper && !rootMovesRestricted && root.half < 100 && !isRepetition(root)) {
+            Move tbMove;
+            unsigned wdl = TB_DRAW;
+            if (probeSyzygyRoot(root, tbMove, wdl)) {
+                const char* outcome = wdl == TB_WIN ? "win" :
+                    wdl == TB_CURSED_WIN ? "cursed win" :
+                    wdl == TB_BLESSED_LOSS ? "blessed loss" :
+                    wdl == TB_LOSS ? "loss" : "draw";
+                emit(std::string("info string Syzygy root hit: ") + outcome);
+                return tbMove;
+            }
+        }
+        Move best = legalMoves.m[0];  // fallback if we run out of time at depth 1
+        iterBest = best;
+        if (!isHelper && legalMoves.n == 1 && softMs < 1e17) return best;  // forced move: don't burn clock
+
+        // Helper threads skip some depths so that they spread over different parts of the tree.
+        static const int skipSize[20] = {1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4};
+        static const int skipPhase[20] = {0, 1, 0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 6, 7};
+
+        double prevMs = 0;
+        int prevScore = 0, stability = 0;
+        Move prevBest = best;
+        for (int d = 1; d <= maxDepth; d++) {
+            if (isHelper) {
+                const int k = (helperId - 1) % 20;
+                if (d > 1 && ((d + skipPhase[k]) / skipSize[k]) % 2) continue;
+            }
+            rootDepth = d;
+            std::memset(rootNodes, 0, sizeof rootNodes);
+            const U64 nodes0 = nodes;
+            int alpha = -INF, beta = INF, delta = 25, score;
+            if (d >= 5) { alpha = std::max(-INF, prevScore - delta); beta = std::min(INF, prevScore + delta); }
+            while (true) {
+                rootBest = -INF;
+                score = negamax(root, d, alpha, beta, 0);
+                if (stopped) break;
+                if (score <= alpha) { beta = (alpha + beta) / 2; alpha = std::max(-INF, score - delta); }
+                else if (score >= beta) beta = std::min(INF, score + delta);
+                else break;
+                delta += delta / 2;
+            }
+            if (stopped) {
+                // A partial iteration is only trustworthy if some root move already beat the window's alpha.
+                if (rootBest > alpha) best = iterBest;
+                break;
+            }
+            best = pvMove = iterBest;
+            hasPv = true;
+            const int scoreDrop = prevScore - score;
+            prevScore = score;
+            lastScore = score;
+            stability = sameMove(best, prevBest) ? stability + 1 : 0;
+            prevBest = best;
+
+            double ms = elapsedMs();
+            if (verbose) {
+                std::ostringstream os;
+                const U64 totalNodes = nodes + g_helperNodes.load(std::memory_order_relaxed);
+                os << "info depth " << d << " score ";
+                if (std::abs(score) >= MATE - MAX_PLY)
+                    os << "mate " << (score > 0 ? (MATE - score + 1) / 2 : -(MATE + score) / 2);
+                else  // in-tree tablebase wins/losses sit just below the mate range: show them as +-20000
+                    os << "cp " << std::max(-20000, std::min(20000, score));
+                os << " nodes " << totalNodes << " nps " << (U64)(totalNodes * 1000.0 / std::max(ms, 1.0))
+                   << " time " << (long long)ms << " pv " << pvString(best);
+                emit(os.str());
+            }
+
+            if (std::abs(score) >= MATE - MAX_PLY) break;  // forced mate found
+            if (isHelper) continue;                         // helpers run until the main thread stops them
+            double iterMs = ms - prevMs;
+            prevMs = ms;
+            double soft = softMs;
+            if ((g_feat & 1024) && softMs < 1e17 && d >= 6) {
+                // Spend less when the best move is stable and dominates the root, more when it keeps changing
+                // or the score is falling.
+                static const double stab[5] = {1.40, 1.20, 1.00, 0.90, 0.80};
+                const U64 tot = nodes - nodes0;
+                const double frac = tot ? (double)rootNodes[best.from][best.to] / (double)tot : 0.5;
+                double scale = stab[std::min(stability, 4)] * std::max(0.55, std::min(1.5, 1.55 - frac));
+                if (scoreDrop > 15) scale *= 1.0 + std::min(scoreDrop, 80) / 100.0;
+                soft = softMs * scale;
+            }
+            // Next depth usually costs ~2.5x the last one: skip it if it would not finish in time.
+            if (ms >= soft || ms + 2.5 * iterMs > std::min(hardMs, soft * 2.5)) break;
+        }
+        return best;
+    }
+};
+Search searcher;
+std::vector<std::unique_ptr<Search>> g_helpers;
+int g_threads = 1;
+double g_moveOverhead = 10;
+
+// ---------- UCI ----------
+const char* START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+
+bool applyMoveStr(Board& b, const std::string& s) {
+    MoveList ml;
+    b.genLegal(ml);
+    for (int i = 0; i < ml.n; i++)
+        if (moveStr(ml.m[i]) == s) { b.make(ml.m[i]); return true; }
+    return false;
+}
+
+bool isGoParameter(const std::string& token) {
+    return token == "depth" || token == "movetime" || token == "wtime" || token == "btime" ||
+           token == "winc" || token == "binc" || token == "movestogo" || token == "nodes" ||
+           token == "infinite" || token == "perft" || token == "searchmoves";
+}
+
+std::vector<Move> parseSearchMoves(const Board& board, const std::vector<std::string>& tokens) {
+    MoveList legal;
+    board.genLegal(legal);
+    std::vector<Move> moves;
+    for (const std::string& token : tokens) {
+        for (int i = 0; i < legal.n; i++) {
+            if (moveStr(legal.m[i]) == token) {
+                if (std::none_of(moves.begin(), moves.end(), [&](const Move& move) {
+                        return sameMove(move, legal.m[i]);
+                    }))
+                    moves.push_back(legal.m[i]);
+                break;
+            }
+        }
+    }
+    return moves;
+}
+
+std::thread worker;
+bool searchIsInfinite = false;
+void stopSearch() {
+    g_stop = true;
+    if (worker.joinable()) worker.join();
+    g_stop = false;
+}
+
+void uciLoop() {
+    Board board;
+    board.setFen(START_FEN);
+    searcher.keys = {board.key};
+    bool posBad = false;
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        std::istringstream is(line);
+        std::string cmd;
+        is >> cmd;
+        if (cmd == "uci") {
+            emit("id name BitChess 0.9.0\nid author you\noption name Hash type spin default 32 min 1 max 32768\n"
+                 "option name Threads type spin default 1 min 1 max 64\n"
+                 "option name Move Overhead type spin default 10 min 0 max 5000\n"
+                 "option name Clear Hash type button\n"
+                 "option name SyzygyPath type string default <empty>\n"
+                 "option name SyzygyProbeLimit type spin default 7 min 0 max 7\n"
+                 "option name Contempt type spin default 0 min -100 max 100\n"
+                 "option name EvalFile type string default nnue.bin\noption name UseNNUE type check default true\n"
+                 "option name Features type spin default " + std::to_string(g_feat) + " min 0 max " + std::to_string(FEAT_MAX) + "\n"
+                 "info string " + g_nnueInfo + "\nuciok");
+        } else if (cmd == "isready") {
+            emit("readyok");
+        } else if (cmd == "setoption") {
+            stopSearch();
+            std::string tok, name, value;
+            is >> tok;  // "name"
+            while (is >> tok && tok != "value") name += (name.empty() ? "" : " ") + tok;
+            std::getline(is, value);  // rest of the line (EvalFile paths may contain spaces)
+            value.erase(0, value.find_first_not_of(" \t"));
+            value.erase(value.find_last_not_of(" \t\r\n") + 1);
+            if (name == "Hash" && !value.empty()) searcher.ownTT.resize((size_t)std::max(1, std::min(32768, std::stoi(value))));
+            else if (name == "Features" && !value.empty()) g_feat = std::max(0, std::min(FEAT_MAX, std::stoi(value)));
+            else if (name == "Threads" && !value.empty()) {
+                g_threads = std::max(1, std::min(64, std::stoi(value)));
+                g_helpers.resize(g_threads - 1);
+                for (auto& h : g_helpers) if (!h) h = std::make_unique<Search>();
+            } else if (name == "Move Overhead" && !value.empty()) g_moveOverhead = std::max(0, std::min(5000, std::stoi(value)));
+            else if (name == "SyzygyProbeLimit" && !value.empty())
+                g_syzygyProbeLimit = std::max(0, std::min(7, std::stoi(value)));
+            else if (name == "Contempt" && !value.empty()) {
+                const int contempt = std::max(-100, std::min(100, std::stoi(value)));
+                if (g_contempt != contempt) {
+                    g_contempt = contempt;
+                    searcher.ownTT.clear();
+                }
+            }
+            else if (name == "SyzygyPath") {
+                std::string info;
+                configureSyzygy(value == "<empty>" ? "" : value, info);
+                emit("info string " + info);
+            }
+            else if (name == "Clear Hash") { searcher.ownTT.clear(); searcher.clearHeuristics(); }
+            else if (name == "EvalFile" && !value.empty()) {
+                if (!loadNNUE(value)) g_nnueInfo = "NNUE load FAILED: " + value + " (" + g_nnueError + ")";
+                emit("info string " + g_nnueInfo);
+            } else if (name == "UseNNUE") {
+                g_useNNUE = (value == "true") &&
+                    (g_nnue.h > 0 || g_bucketedNNUE.h > 0 || g_useNNUE768);
+                g_nnGen++;
+            }
+        } else if (cmd == "ucinewgame") {
+            stopSearch();
+            searcher.ownTT.clear();
+            searcher.clearHeuristics();
+            for (auto& h : g_helpers) h->clearHeuristics();
+            board.setFen(START_FEN);
+            searcher.keys = {board.key};
+            posBad = false;
+        } else if (cmd == "position") {
+            stopSearch();
+            std::string tok, fen;
+            posBad = false;
+            is >> tok;
+            if (tok == "startpos") fen = START_FEN;
+            else if (tok == "fen") {
+                while (is >> tok && tok != "moves") fen += tok + " ";
+            }
+            if (!board.setFen(fen)) { board.setFen(START_FEN); posBad = true; }
+            searcher.keys = {board.key};
+            if (tok != "moves") is >> tok;  // consume "moves" if present
+            std::string mv;
+            while (is >> mv) {
+                if (!applyMoveStr(board, mv)) { posBad = true; break; }
+                searcher.keys.push_back(board.key);
+            }
+        } else if (cmd == "go") {
+            stopSearch();
+            int depth = 64;
+            double movetime = -1, wtime = -1, btime = -1, winc = 0, binc = 0;
+            int movestogo = 0;
+            long long nodeLim = -1;
+            bool infinite = false, doPerft = false, restrictRootMoves = false;
+            std::string tok;
+            std::vector<std::string> goArgs;
+            while (is >> tok) goArgs.push_back(tok);
+            std::vector<std::string> rootMoveTokens;
+            for (size_t i = 0; i < goArgs.size();) {
+                tok = goArgs[i++];
+                if (tok == "searchmoves") {
+                    restrictRootMoves = true;
+                    while (i < goArgs.size() && !isGoParameter(goArgs[i]))
+                        rootMoveTokens.push_back(goArgs[i++]);
+                } else if (tok == "depth" && i < goArgs.size()) depth = std::stoi(goArgs[i++]);
+                else if (tok == "movetime" && i < goArgs.size()) movetime = std::stod(goArgs[i++]);
+                else if (tok == "wtime" && i < goArgs.size()) wtime = std::stod(goArgs[i++]);
+                else if (tok == "btime" && i < goArgs.size()) btime = std::stod(goArgs[i++]);
+                else if (tok == "winc" && i < goArgs.size()) winc = std::stod(goArgs[i++]);
+                else if (tok == "binc" && i < goArgs.size()) binc = std::stod(goArgs[i++]);
+                else if (tok == "movestogo" && i < goArgs.size()) movestogo = std::stoi(goArgs[i++]);
+                else if (tok == "nodes" && i < goArgs.size()) nodeLim = std::stoll(goArgs[i++]);
+                else if (tok == "infinite") infinite = true;
+                else if (tok == "perft" && i < goArgs.size()) { doPerft = true; depth = std::stoi(goArgs[i++]); }
+            }
+            if (doPerft) {
+                emit("nodes " + std::to_string(perft(board, std::max(1, depth))));
+                continue;
+            }
+            std::vector<Move> rootMoves;
+            if (restrictRootMoves) {
+                rootMoves = parseSearchMoves(board, rootMoveTokens);
+                if (rootMoves.empty()) {
+                    emit("info string searchmoves contains no legal moves");
+                    emit("bestmove 0000");
+                    continue;
+                }
+            }
+            double soft = 1e18, hard = 1e18;
+            double myTime = board.stm == WHITE ? wtime : btime;
+            double inc = board.stm == WHITE ? winc : binc;
+            if (myTime >= 0) myTime = std::max(1.0, myTime - g_moveOverhead);
+            if (movetime >= 0) {
+                soft = hard = std::max(1.0, movetime - 10);
+            } else if (myTime >= 0) {
+                if (inc > 0) {
+                    // Budget for the increment as recurring time, while keeping a larger reserve in low-material endings.
+                    const int pieces = popcount(board.all);
+                    const double movesLeft = movestogo > 0 ? movestogo + 1.0 :
+                        (pieces >= 24 ? 30.0 : pieces >= 14 ? 24.0 : 20.0);
+                    const double opt = myTime / movesLeft + inc;
+                    const double softFactor = (g_feat & 4096) ? 0.70 : 0.58;
+                    soft = opt * softFactor;
+                    hard = std::max(1.0, std::min(opt * 2.6, myTime * 0.65));
+                } else {
+                    const double opt = myTime / (movestogo > 0 ? movestogo + 1 : 25);
+                    if (g_feat & 4096) {
+                        double scale = myTime < 8000 ? 0.25 : myTime < 20000 ? 0.35 : myTime < 60000 ? 0.45 : 0.60;
+                        soft = opt * scale;
+                        hard = std::max(5.0, std::min(opt * 2.5, myTime * 0.30));
+                    } else {
+                        soft = opt * 0.4;
+                        hard = std::max(5.0, std::min(opt * 2.5, myTime * 0.4));
+                    }
+                }
+            }
+            searcher.nodeLimit = nodeLim > 0 ? (U64)nodeLim : ~0ULL;
+            searchIsInfinite = infinite;
+            Board root = board;
+            worker = std::thread([root, depth, soft, hard, infinite, restrictRootMoves, rootMoves]() {
+                searcher.rootMovesRestricted = restrictRootMoves;
+                searcher.rootMoves = rootMoves;
+                // Lazy SMP: helpers search the same root with their own heuristics and the shared TT.
+                if (g_contempt) searcher.ownTT.clear();
+                g_helperStop = false;
+                g_helperNodes = 0;
+                std::vector<std::thread> helperThreads;
+                for (int i = 0; !restrictRootMoves && i < (int)g_helpers.size(); i++) {
+                    Search* h = g_helpers[i].get();
+                    h->isHelper = true; h->verbose = false; h->helperId = i + 1;
+                    h->tt = &searcher.ownTT; h->keys = searcher.keys; h->nodeLimit = ~0ULL;
+                    helperThreads.emplace_back([h, root, depth, hard]() { h->think(root, depth, 1e18, hard); });
+                }
+                Move m = searcher.think(root, depth, soft, hard);
+                g_helperStop = true;
+                for (auto& t : helperThreads) t.join();
+                searcher.rootMovesRestricted = false;
+                searcher.rootMoves.clear();
+                if (infinite)  // UCI: an infinite search must not report until "stop"
+                    while (!g_stop) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                emit(std::string("bestmove ") + (m.from == m.to ? "0000" : moveStr(m)));
+            });
+        } else if (cmd == "stop") {
+            stopSearch();
+        } else if (cmd == "status") {  // helper for test harnesses: game state of the current position
+            MoveList ml;
+            board.genLegal(ml);
+            std::string s;
+            if (posBad) s = "illegal";
+            else if (ml.n == 0) s = board.inCheck(board.stm) ? "checkmate" : "stalemate";
+            else if (board.half >= 100) s = "fifty";
+            else if (insufficientMaterial(board)) s = "insufficient";
+            else s = "ongoing";
+            emit(s + " " + std::to_string(board.key));
+        } else if (cmd == "quit") {
+            stopSearch();
+            return;
+        }
+    }
+    // stdin closed (e.g. piped input): let a finite search finish, interrupt an infinite one.
+    if (searchIsInfinite) g_stop = true;
+    if (worker.joinable()) worker.join();
+}
+
+
+// ---------- Self-play data generation (training data for NNUE) ----------
+// Output: one line per position:  <fen> | <score, centipawns, White's point of view> | <result: 1.0 / 0.5 / 0.0, White's view>
+std::string boardFen(const Board& b) {
+    static const char* pcs = "pnbrqk";
+    std::string s;
+    for (int r = 7; r >= 0; r--) {
+        int e = 0;
+        for (int f = 0; f < 8; f++) {
+            int sq = r * 8 + f, p = b.mb[sq];
+            if (p == NO_PIECE) { e++; continue; }
+            if (e) { s += char('0' + e); e = 0; }
+            char ch = pcs[p];
+            if (b.occ[WHITE] & bit(sq)) ch = (char)toupper(ch);
+            s += ch;
+        }
+        if (e) s += char('0' + e);
+        if (r) s += '/';
+    }
+    s += b.stm == WHITE ? " w " : " b ";
+    std::string c;
+    if (b.castling & WK) c += 'K';
+    if (b.castling & WQ) c += 'Q';
+    if (b.castling & BK) c += 'k';
+    if (b.castling & BQ) c += 'q';
+    s += c.empty() ? "-" : c;
+    s += ' ';
+    if (b.ep >= 0) { s += char('a' + b.ep % 8); s += char('1' + b.ep / 8); } else s += '-';
+    s += " " + std::to_string(b.half) + " " + std::to_string(b.full);
+    return s;
+}
+
+// 0 = ongoing, 1 = White wins, 2 = Black wins, 3 = draw. `hist` holds the keys of every position so far, including this one.
+int gameState(const Board& b, const std::vector<U64>& hist) {
+    MoveList ml;
+    b.genLegal(ml);
+    if (ml.n == 0) return b.inCheck(b.stm) ? (b.stm == WHITE ? 2 : 1) : 3;
+    if (b.half >= 100 || insufficientMaterial(b)) return 3;
+    int rep = 0;
+    for (U64 k : hist) if (k == b.key) rep++;
+    return rep >= 3 ? 3 : 0;
+}
+
+// Positions before this game ply (random opening included) are searched but not recorded: right after the random
+// opening the position is often tactically noisy and the labels are unreliable.
+constexpr int DG_MIN_RECORD_PLY = 16;
+
+// Early adjudication with Syzygy WDL when the tables are loaded and the position is in range.
+// 0 = undecided, 1 = White wins, 2 = Black wins, 3 = draw.
+int adjudicateTB(const Board& b) {
+    if (!syzygyInRange(b) || b.castling != 0) return 0;
+    const unsigned wdl = probeSyzygyWdl(b);
+    if (wdl == TB_RESULT_FAILED) return 0;
+    if (wdl == TB_DRAW || wdl == TB_CURSED_WIN || wdl == TB_BLESSED_LOSS) return 3;  // cursed/blessed = 50-move draws
+    if (b.half > 30) return 0;  // a plain win after a long non-zeroing streak may already be spoiled by the 50-move rule
+    return (wdl == TB_WIN) == (b.stm == WHITE) ? 1 : 2;
+}
+
+// Without tablebases: a bare king against king + queen/rook is a trivial win once the search agrees (the score guard keeps
+// hanging pieces and stalemate tricks from being adjudicated), and a pawnless ending of <= 4 pieces that the search keeps
+// seeing as level is a draw. `white` is the search score from White's view; `levelCnt` counts consecutive level plies.
+int adjudicateSmall(const Board& b, int white, int& levelCnt) {
+    if (popcount(b.all) > 4) { levelCnt = 0; return 0; }
+    for (int c = 0; c < 2; c++) {
+        const bool bareLoser = b.occ[c ^ 1] == b.pc[c ^ 1][KING];
+        if (bareLoser && (b.pc[c][QUEEN] | b.pc[c][ROOK]) && (c == WHITE ? white : -white) >= 600) return c == WHITE ? 1 : 2;
+    }
+    const bool pawnless = !(b.pc[WHITE][PAWN] | b.pc[BLACK][PAWN]);
+    levelCnt = (pawnless && std::abs(white) <= 10) ? levelCnt + 1 : 0;
+    return levelCnt >= 8 ? 3 : 0;
+}
+
+struct DataGenCfg { long long games = 100, nodes = 5000; std::string out = "data.txt"; int threads = 1; U64 seed = 1; };
+std::mutex dgMutex;
+std::atomic<long long> dgGames{0}, dgPositions{0};
+
+void dgWorker(int tid, const DataGenCfg& cfg, std::ofstream& out, long long myGames) {
+    std::mt19937_64 rng(cfg.seed * 1000003ULL + (U64)tid * 7919ULL + 17);
+    auto S = std::make_unique<Search>();
+    S->verbose = false;
+    S->ownTT.resize(16);
+    for (long long g = 0; g < myGames; g++) {
+        Board b;
+        std::vector<U64> hist;
+        // 1) random opening (8-9 plies), rejected if the position is already lopsided
+        while (true) {
+            b.setFen(START_FEN);
+            hist = {b.key};
+            int plies = 8 + (int)(rng() % 2);
+            bool ok = true;
+            for (int i = 0; i < plies && ok; i++) {
+                MoveList ml;
+                b.genLegal(ml);
+                if (ml.n == 0) { ok = false; break; }
+                b.make(ml.m[rng() % ml.n]);
+                hist.push_back(b.key);
+            }
+            if (!ok || gameState(b, hist) != 0) continue;
+            S->ownTT.clear();
+            S->keys = hist;
+            S->nodeLimit = 20000;
+            S->think(b, 10, 1e18, 1e18);
+            if (std::abs(S->lastScore) <= 300) break;
+        }
+        // 2) self-play at a fixed node count
+        struct Rec { std::string fen; int white; };
+        std::vector<Rec> recs;
+        int res = 3, winCnt = 0, drawCnt = 0, levelCnt = 0;
+        S->ownTT.clear();
+        while (true) {
+            int st = gameState(b, hist);
+            if (st) { res = st; break; }
+            if (hist.size() > 600) { res = 3; break; }
+            if (const int tb = adjudicateTB(b)) { res = tb; break; }  // known result: don't waste a search on it
+            S->keys = hist;
+            S->nodeLimit = (U64)cfg.nodes;
+            Move m = S->think(b, 64, 1e18, 1e18);
+            int sc = S->lastScore;  // side-to-move view
+            int white = b.stm == WHITE ? sc : -sc;
+            if (std::abs(sc) >= MATE - MAX_PLY) { res = ((sc > 0) == (b.stm == WHITE)) ? 1 : 2; break; }
+            const bool noisy = (m.flags & (F_CAPTURE | F_EP)) || m.promo;
+            const int gamePly = (int)hist.size() - 1;  // plies played since the start position, random opening included
+            if (gamePly >= DG_MIN_RECORD_PLY && !noisy && !b.inCheck(b.stm)) recs.push_back({boardFen(b), white});
+            winCnt = std::abs(white) >= 2000 ? winCnt + 1 : 0;
+            if (winCnt >= 6) { res = white > 0 ? 1 : 2; break; }
+            drawCnt = (hist.size() > 100 && std::abs(white) <= 8) ? drawCnt + 1 : 0;
+            if (drawCnt >= 16) { res = 3; break; }
+            if (const int small = adjudicateSmall(b, white, levelCnt)) { res = small; break; }
+            b.make(m);
+            hist.push_back(b.key);
+        }
+        const char* rs = res == 1 ? "1.0" : res == 2 ? "0.0" : "0.5";
+        {
+            std::lock_guard<std::mutex> lk(dgMutex);
+            for (auto& r : recs) out << r.fen << " | " << r.white << " | " << rs << "\n";
+            out.flush();
+        }
+        dgPositions += (long long)recs.size();
+        long long done = ++dgGames;
+        if (done % 50 == 0) std::cerr << "games " << done << "/" << cfg.games << "  positions " << dgPositions << std::endl;
+    }
+}
+
+int runDatagen(const DataGenCfg& cfg) {
+    std::ofstream out(cfg.out, std::ios::app);
+    if (!out) { std::cerr << "Cannot open " << cfg.out << "\n"; return 1; }
+    auto t0 = std::chrono::steady_clock::now();
+    std::vector<std::thread> th;
+    for (int t = 0; t < cfg.threads; t++) {
+        long long mine = cfg.games / cfg.threads + (t < cfg.games % cfg.threads ? 1 : 0);
+        th.emplace_back(dgWorker, t, std::cref(cfg), std::ref(out), mine);
+    }
+    for (auto& t : th) t.join();
+    double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::cerr << "Done: " << dgGames << " games, " << dgPositions << " positions in " << (long long)sec << "s ("
+              << (long long)(dgPositions / std::max(sec, 1e-9)) << " positions/s)\n";
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    initTables();
+    searcher.ownTT.resize(32);
+    if (const char* f = std::getenv("FEATURES")) g_feat = std::atoi(f);
+    if (const char* e = std::getenv("EVALFILE")) {  // e.g. `set EVALFILE=nnue.bin` also works for datagen / eval / search
+        if (!loadNNUE(e)) { std::cerr << "Cannot load EVALFILE " << e << " (" << g_nnueError << ")\n"; return 1; }
+    }
+    if (const char* sz = std::getenv("SYZYGYPATH")) {  // CLI modes (datagen / search / bench) can use tablebases too
+        std::string info;
+        if (!configureSyzygy(sz, info)) { std::cerr << info << "\n"; return 1; }
+        std::cerr << info << "\n";
+    }
+    if (argc == 1) {
+        if (!g_useNNUE) {  // look for nnue.bin next to the executable, then in the working directory
+            std::string exe = argv[0], dir;
+            size_t cut = exe.find_last_of("/\\");
+            if (cut != std::string::npos) dir = exe.substr(0, cut + 1);
+            if (!loadNNUE(dir + "nnue.bin")) loadNNUE("nnue.bin");
+        }
+        uciLoop();
+        return 0;
+    }
+
+    std::string mode = argv[1];
+    if (mode == "bench") {  // fixed-depth search over a position set: node count = signature, nps = speed
+        static const char* fens[] = {
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+            "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+            "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+            "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10",
+            "2rr3k/pp3pp1/1nnqbN1p/3pN3/2pP4/2P3Q1/PPB4P/R4RK1 w - - 0 1",
+            "8/8/4k3/8/8/4K3/4P3/8 w - - 0 1",
+            "6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1"};
+        int d = argc > 2 ? std::stoi(argv[2]) : 9;
+        U64 total = 0; double ms = 0;
+        searcher.verbose = false;
+        for (auto f : fens) {
+            Board b; b.setFen(f);
+            searcher.ownTT.clear();
+            searcher.keys = {b.key};
+            searcher.think(b, d, 1e18, 1e18);
+            total += searcher.nodes; ms += searcher.elapsedMs();
+        }
+        std::cout << "Nodes: " << total << "  Time: " << (long long)ms << "ms  NPS: "
+                  << (U64)(total * 1000.0 / std::max(ms, 1.0)) << "\n";
+        return 0;
+    }
+    if (mode == "datagen") {  // datagen <games> <nodes> <outfile> [threads] [seed]
+        if (argc < 5) { std::cerr << "Usage: " << argv[0] << " datagen <games> <nodes> <outfile> [threads] [seed]\n"; return 1; }
+        DataGenCfg cfg;
+        cfg.games = std::stoll(argv[2]); cfg.nodes = std::stoll(argv[3]); cfg.out = argv[4];
+        if (argc > 5) cfg.threads = std::max(1, std::stoi(argv[5]));
+        if (argc > 6) cfg.seed = (U64)std::stoull(argv[6]);
+        return runDatagen(cfg);
+    }
+    const bool pureNNUEEval = mode == "nnue-eval";
+    if (argc < 3 || (mode != "perft" && mode != "divide" && mode != "search" &&
+                     mode != "eval" && !pureNNUEEval)) {
+        std::cerr << "Usage: " << argv[0] << "                  (UCI mode)\n"
+                  << "       " << argv[0] << " perft|divide|search|eval <depth> [fen] | nnue-eval <fen> | bench [depth] | datagen <games> <nodes> <out> [threads] [seed]\n";
+        return 1;
+    }
+    Board b;
+    const char* fen = pureNNUEEval ? argv[2] : (argc > 3 ? argv[3] : START_FEN);
+    if (!b.setFen(fen)) { std::cerr << "Bad FEN\n"; return 1; }
+
+    if (pureNNUEEval) {
+        if (!g_useNNUE) {
+            std::cerr << "No NNUE loaded; set EVALFILE to an LCNNUE01, BCNN, or NNUE768 network.\n";
+            return 1;
+        }
+        std::cout << nnueEvalFull(b) << "\n";
+        return 0;
+    }
+
+    int depth = std::stoi(argv[2]);
+    if (mode == "eval") { std::cout << evaluate(b) << "\n"; return 0; }
+    if (mode == "search") {
+        searcher.keys = {b.key};
+        Move m = searcher.think(b, depth, 1e18, 1e18);
+        std::cout << "bestmove " << moveStr(m) << "\n";
+        return 0;
+    }
+
+    auto t0 = std::chrono::steady_clock::now();
+    U64 total = 0;
+    if (mode == "divide") {
+        MoveList ml;
+        b.genLegal(ml);
+        for (int i = 0; i < ml.n; i++) {
+            Board c = b;
+            c.make(ml.m[i]);
+            U64 n = depth == 1 ? 1 : perft(c, depth - 1);
+            std::cout << moveStr(ml.m[i]) << ": " << n << "\n";
+            total += n;
+        }
+    } else {
+        total = perft(b, depth);
+    }
+    double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::cout << "Nodes: " << total << "  Time: " << sec << "s  NPS: "
+              << (sec > 0 ? (U64)(total / sec) : 0) << "\n";
+    return 0;
+}
