@@ -2040,7 +2040,9 @@ struct Search {
         const int passerScore = passedPawnRaceScore(b, g_feat & 2048);
         const int connected = (g_feat & 8192) ? connectedPawnScore(b) : 0;
         const int defense = tacticalDefenseScore(b);
-        return nnueScore + (b.stm == WHITE ? passerScore + connected + defense : -passerScore - connected - defense);
+        int sc = nnueScore + (b.stm == WHITE ? passerScore + connected + defense : -passerScore - connected - defense);
+        if (b.half > 30) sc = sc * (110 - std::min(b.half, 100)) / 80;
+        return sc;
     }
     void setChild(int ply, const Move& m, bool isNull) {  // describe how ply+1 follows from ply
         AccNode& c = ast[ply + 1];
@@ -2764,7 +2766,7 @@ void uciLoop() {
         std::string cmd;
         is >> cmd;
         if (cmd == "uci") {
-            emit("id name BitChess 0.9.3\nid author you\noption name Hash type spin default 32 min 1 max 32768\n"
+            emit("id name BitChess 0.9.4\nid author you\noption name Hash type spin default 32 min 1 max 32768\n"
                  "option name Threads type spin default 1 min 1 max 64\n"
                  "option name Move Overhead type spin default 10 min 0 max 5000\n"
                  "option name Clear Hash type button\n"
@@ -2962,7 +2964,7 @@ void uciLoop() {
                         for (const Search* th : threads) {
                             const Move cm = th->completedMove;
                             if (votes[cm.from][cm.to] > bestVotes &&
-                                maxDepthForMove[cm.from][cm.to] >= searcher.completedDepth) {
+                                maxDepthForMove[cm.from][cm.to] > searcher.completedDepth) {
                                 bestVotes = votes[cm.from][cm.to];
                                 m = cm;
                             }
