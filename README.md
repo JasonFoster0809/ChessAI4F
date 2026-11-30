@@ -14,11 +14,11 @@ This compiles `bitchess` with `-std=c++17 -O3 -mpopcnt -pthread` and embeds `mod
 
 ## Build on Windows
 
-Use a GCC/G++ toolchain such as Strawberry Perl or MinGW-w64. From the repository root:
+Use a GCC/G++ toolchain such as Strawberry Perl or MinGW-w64. Include `-static` so the executable runs on machines without MinGW runtime DLLs installed:
 
 ```powershell
 gcc -O2 -Ithird_party/fathom -c third_party/fathom/tbprobe.c -o tbprobe.o
-g++ -std=c++17 -O3 -mpopcnt -DEMBED_NNUE -pthread -Ithird_party/fathom -o bitchess.exe main_v091.cpp tbprobe.o
+g++ -std=c++17 -O3 -mpopcnt -DEMBED_NNUE -pthread -static -Ithird_party/fathom -o bitchess.exe main_v091.cpp tbprobe.o
 ```
 
 Avoid `-march=native` when building binaries intended for other CPUs or automated testing servers.
