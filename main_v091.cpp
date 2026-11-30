@@ -1110,9 +1110,7 @@ bool loadNNUE768(const std::string& path) {
     return true;
 }
 
-bool loadBucketedNNUE(const std::string& path) {
-    std::ifstream f(path, std::ios::binary);
-    if (!f) { g_nnueError = "cannot open file"; return false; }
+bool loadBucketedNNUEStream(std::istream& f, std::streamoff fileSize, const std::string& label) {
     char magic[8];
     int32_t hdr[6];
     f.read(magic, sizeof magic);
@@ -1131,9 +1129,7 @@ bool loadBucketedNNUE(const std::string& path) {
     const std::streamoff expected = 8 + 6 * 4 +
         2LL * ((int64_t)NN_BUCKETS * 768 * h + h + (int64_t)NN_OUTPUT_BUCKETS * 2 * h) +
         4LL * NN_OUTPUT_BUCKETS;
-    f.seekg(0, std::ios::end);
-    if (f.tellg() != expected) { g_nnueError = "unexpected file size"; return false; }
-    f.seekg(8 + 6 * 4, std::ios::beg);
+    if (fileSize != expected) { g_nnueError = "unexpected file size"; return false; }
 
     BucketedNNUE n;
     n.h = h; n.qa = hdr[3]; n.qb = hdr[4]; n.scale = hdr[5];
@@ -1154,10 +1150,61 @@ bool loadBucketedNNUE(const std::string& path) {
     g_useNNUE768 = false;
     g_useNNUE = true;
     g_nnGen++;
-    g_nnueInfo = "NNUE loaded: " + path + " (king buckets 8, hidden " + std::to_string(h) + ")";
+    g_nnueInfo = "NNUE loaded: " + label + " (king buckets 8, hidden " + std::to_string(h) + ")";
     g_nnueError.clear();
     return true;
 }
+
+bool loadBucketedNNUE(const std::string& path) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) { g_nnueError = "cannot open file"; return false; }
+    const std::streamoff fileSize = f.tellg();
+    f.seekg(0, std::ios::beg);
+    return loadBucketedNNUEStream(f, fileSize, path);
+}
+
+#ifdef EMBED_NNUE
+#if defined(__APPLE__)
+#define BIT_ASM_SYM(s) "_" #s
+#else
+#define BIT_ASM_SYM(s) #s
+#endif
+extern "C" {
+    extern const unsigned char g_embedded_nnue_start[];
+    extern const unsigned char g_embedded_nnue_end[];
+}
+__asm__(
+#ifdef _WIN32
+    ".section .rdata,\"dr\"\n"
+#else
+    ".section .rodata\n"
+#endif
+    ".balign 16\n"
+    ".global " BIT_ASM_SYM(g_embedded_nnue_start) "\n"
+    BIT_ASM_SYM(g_embedded_nnue_start) ":\n"
+    ".incbin \"models/nnue_full_h512.bin\"\n"
+    ".global " BIT_ASM_SYM(g_embedded_nnue_end) "\n"
+    BIT_ASM_SYM(g_embedded_nnue_end) ":\n"
+    ".text\n"
+);
+
+struct MemBuf : std::streambuf {
+    MemBuf(const char* begin, const char* end) {
+        char* p = const_cast<char*>(begin);
+        setg(p, p, const_cast<char*>(end));
+    }
+};
+
+bool loadEmbeddedNNUE() {
+    const char* begin = reinterpret_cast<const char*>(g_embedded_nnue_start);
+    const char* end = reinterpret_cast<const char*>(g_embedded_nnue_end);
+    if (end <= begin) { g_nnueError = "empty embedded NNUE"; return false; }
+    MemBuf mb(begin, end);
+    std::istream is(&mb);
+    return loadBucketedNNUEStream(is, static_cast<std::streamoff>(end - begin),
+                                  "embedded (models/nnue_full_h512.bin)");
+}
+#endif
 
 bool loadNNUE(const std::string& path) {
     g_nnueError.clear();
@@ -2265,14 +2312,14 @@ void uciLoop() {
         std::string cmd;
         is >> cmd;
         if (cmd == "uci") {
-            emit("id name BitChess 0.9.0\nid author you\noption name Hash type spin default 32 min 1 max 32768\n"
+            emit("id name BitChess 0.9.1\nid author you\noption name Hash type spin default 32 min 1 max 32768\n"
                  "option name Threads type spin default 1 min 1 max 64\n"
                  "option name Move Overhead type spin default 10 min 0 max 5000\n"
                  "option name Clear Hash type button\n"
                  "option name SyzygyPath type string default <empty>\n"
                  "option name SyzygyProbeLimit type spin default 7 min 0 max 7\n"
                  "option name Contempt type spin default 0 min -100 max 100\n"
-                 "option name EvalFile type string default nnue.bin\noption name UseNNUE type check default true\n"
+                 "option name EvalFile type string default models/nnue_full_h512.bin\noption name UseNNUE type check default true\n"
                  "option name Features type spin default " + std::to_string(g_feat) + " min 0 max " + std::to_string(FEAT_MAX) + "\n"
                  "info string " + g_nnueInfo + "\nuciok");
         } else if (cmd == "isready") {
@@ -2628,18 +2675,35 @@ int main(int argc, char** argv) {
         if (!configureSyzygy(sz, info)) { std::cerr << info << "\n"; return 1; }
         std::cerr << info << "\n";
     }
-    if (argc == 1) {
-        if (!g_useNNUE) {  // look for nnue.bin next to the executable, then in the working directory
-            std::string exe = argv[0], dir;
-            size_t cut = exe.find_last_of("/\\");
-            if (cut != std::string::npos) dir = exe.substr(0, cut + 1);
-            if (!loadNNUE(dir + "nnue.bin")) loadNNUE("nnue.bin");
+    auto autoLoadDefaultNNUE = [&]() {
+        if (g_useNNUE) return;
+        std::string exe = argv[0] ? argv[0] : "", dir;
+        size_t cut = exe.find_last_of("/\\");
+        if (cut != std::string::npos) dir = exe.substr(0, cut + 1);
+        const std::string candidates[] = {
+            dir + "models/nnue_full_h512.bin",
+            "models/nnue_full_h512.bin",
+            dir + "nnue_full_h512.bin",
+            "nnue_full_h512.bin",
+            dir + "nnue.bin",
+            "nnue.bin",
+        };
+        for (const auto& c : candidates) {
+            if (!c.empty() && loadNNUE(c)) return;
         }
+#ifdef EMBED_NNUE
+        loadEmbeddedNNUE();
+#endif
+    };
+
+    if (argc == 1) {
+        autoLoadDefaultNNUE();
         uciLoop();
         return 0;
     }
 
     std::string mode = argv[1];
+    if (mode == "bench" || mode == "eval" || mode == "search") autoLoadDefaultNNUE();
     if (mode == "bench") {  // fixed-depth search over a position set: node count = signature, nps = speed
         static const char* fens[] = {
             "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
