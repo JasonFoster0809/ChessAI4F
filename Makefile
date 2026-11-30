@@ -1,0 +1,29 @@
+CXX ?= g++
+CC ?= gcc
+CXXFLAGS ?= -std=c++17 -O3 -mpopcnt -pthread
+CFLAGS ?= -O2
+EMBED_NNUE ?= 1
+
+ifeq ($(OS),Windows_NT)
+	EXE ?= bitchess.exe
+else
+	EXE ?= bitchess
+endif
+
+NNUE_DEFINES :=
+ifeq ($(EMBED_NNUE),1)
+	NNUE_DEFINES += -DEMBED_NNUE
+endif
+
+.PHONY: all clean
+
+all: $(EXE)
+
+tbprobe.o: third_party/fathom/tbprobe.c
+	$(CC) $(CFLAGS) -Ithird_party/fathom -c $< -o $@
+
+$(EXE): main_v091.cpp tbprobe.o models/nnue_full_h512.bin
+	$(CXX) $(CXXFLAGS) $(NNUE_DEFINES) -Ithird_party/fathom -o $@ main_v091.cpp tbprobe.o
+
+clean:
+	rm -f tbprobe.o $(EXE) bitchess bitchess.exe
