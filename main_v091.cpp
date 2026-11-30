@@ -22,6 +22,9 @@
 #include <string>
 #include <thread>
 #include <vector>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 #include "third_party/fathom/tbprobe.h"
 
 using U64 = uint64_t;
@@ -194,7 +197,13 @@ void initTables() {
         for (int m = 1; m < 64; m++) lmrTable[d][m] = (int)(0.75 + std::log((double)d) * std::log((double)m) / 2.25);
     castleMask[0] &= ~WQ;  castleMask[4] &= ~(WK | WQ);  castleMask[7] &= ~WK;
     castleMask[56] &= ~BQ; castleMask[60] &= ~(BK | BQ); castleMask[63] &= ~BK;
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+    __builtin_cpu_init();
+    extern bool g_hasAVX2;
+    g_hasAVX2 = __builtin_cpu_supports("avx2");
+#endif
 }
+bool g_hasAVX2 = false;
 
 inline U64 pawnAttacksBB(int c, U64 p) {
     return c == WHITE ? (((p << 7) & ~FILE_H) | ((p << 9) & ~FILE_A))
@@ -251,7 +260,9 @@ constexpr int NN_BUCKETS = 8;
 constexpr int NN_OUTPUT_BUCKETS = 8;
 struct BucketedNNUE {
     int h = 0, qa = NN_QA, qb = 64, scale = 400;
-    std::vector<int16_t> w1, b1, outW;
+    bool int16Safe = false;
+    bool simdOutSafe = false;
+    AlignedVec<int16_t> w1, b1, outW;
     std::vector<int32_t> outBias;
 };
 BucketedNNUE g_bucketedNNUE;
@@ -277,6 +288,8 @@ struct Board {
     uint8_t mb[64];  // piece type on each square (NO_PIECE if empty)
     int stm = WHITE, castling = 0, ep = -1, half = 0, full = 1;
     U64 key = 0;  // Zobrist hash
+    U64 pawnKey = 0;
+    U64 nonPawnKey[2] = {0, 0};
 
     Board() { std::fill(mb, mb + 64, (uint8_t)NO_PIECE); }
 
@@ -285,9 +298,13 @@ struct Board {
 
     void addPiece(int c, int p, int sq) {
         pc[c][p] |= bit(sq); occ[c] |= bit(sq); all |= bit(sq); mb[sq] = p; key ^= zPiece[c][p][sq];
+        if (p == PAWN) pawnKey ^= zPiece[c][p][sq];
+        else nonPawnKey[c] ^= zPiece[c][p][sq];
     }
     void removePiece(int c, int p, int sq) {
         pc[c][p] &= ~bit(sq); occ[c] &= ~bit(sq); all &= ~bit(sq); mb[sq] = NO_PIECE; key ^= zPiece[c][p][sq];
+        if (p == PAWN) pawnKey ^= zPiece[c][p][sq];
+        else nonPawnKey[c] ^= zPiece[c][p][sq];
     }
 
     bool setFen(const std::string& fen) {
@@ -1037,7 +1054,8 @@ bool readLE32(std::istream& f, int32_t& value) {
     return true;
 }
 
-bool readLE16Vector(std::istream& f, std::vector<int16_t>& values, size_t count) {
+template <class Vec>
+bool readLE16Vector(std::istream& f, Vec& values, size_t count) {
     values.resize(count);
     for (size_t i = 0; i < count; i++)
         if (!readLE16(f, values[i])) return false;
@@ -1143,6 +1161,36 @@ bool loadBucketedNNUEStream(std::istream& f, std::streamoff fileSize, const std:
     for (int32_t& value : n.outBias)
         if (!readLE32(f, value)) { g_nnueError = "truncated output biases"; return false; }
     if (f.peek() != std::char_traits<char>::eof()) { g_nnueError = "unexpected trailing data"; return false; }
+
+    n.int16Safe = (h % 16 == 0);
+    if (n.int16Safe) {
+        std::vector<int> maxW(h, 0);
+        for (int b = 0; b < NN_BUCKETS && n.int16Safe; b++) {
+            std::fill(maxW.begin(), maxW.end(), 0);
+            for (int ft = 0; ft < 768; ft++) {
+                const int16_t* row = n.w1.data() + ((size_t)b * 768 + ft) * h;
+                for (int i = 0; i < h; i++) {
+                    int v = std::abs((int)row[i]);
+                    if (v > maxW[i]) maxW[i] = v;
+                }
+            }
+            for (int i = 0; i < h; i++) {
+                if (std::abs((int)n.b1[i]) + 34 * maxW[i] > INT16_MAX) { n.int16Safe = false; break; }
+            }
+        }
+    }
+    n.simdOutSafe = n.int16Safe;
+    for (int ob = 0; ob < NN_OUTPUT_BUCKETS && n.simdOutSafe; ob++) {
+        int64_t sumAbs = 0;
+        int maxOw = 0;
+        const int16_t* ow = n.outW.data() + (size_t)ob * 2 * h;
+        for (int j = 0; j < 2 * h; j++) {
+            int a = std::abs((int)ow[j]);
+            if (a > maxOw) maxOw = a;
+            sumAbs += a;
+        }
+        if (maxOw > 128 || (int64_t)n.qa * n.qa * sumAbs > INT32_MAX) n.simdOutSafe = false;
+    }
 
     g_bucketedNNUE = std::move(n);
     g_nnue = NNUE();
@@ -1291,6 +1339,157 @@ inline int nnueOut(const int16_t* us, const int16_t* them) {
     const int64_t out = (int64_t)dot + n.b2;
     const int64_t cp = out * n.scale / ((int64_t)n.qa * n.qb);
     return (int)std::min<int64_t>(std::max<int64_t>(cp, -20000), 20000);
+}
+
+inline void kingBucketInfo(const Board& b, int persp, int& bucket, bool& mirror) {
+    static constexpr int kingBucketTable[32] = {
+        0, 1, 2, 3, 4, 4, 5, 5,
+        6, 6, 7, 7, 6, 6, 7, 7,
+        6, 6, 7, 7, 6, 6, 7, 7,
+        6, 6, 7, 7, 6, 6, 7, 7
+    };
+    int kingSq = lsb(b.pc[persp][KING]);
+    if (persp == BLACK) kingSq ^= 56;
+    mirror = (kingSq & 7) >= 4;
+    if (mirror) kingSq ^= 7;
+    bucket = kingBucketTable[(kingSq / 8) * 4 + (kingSq & 7)];
+}
+
+inline size_t bucketedIdx(int bucket, bool mirror, int color, int piece, int sq, int persp) {
+    if (persp == BLACK) sq ^= 56;
+    if (mirror) sq ^= 7;
+    const int relativePiece = (color == persp ? 0 : 6) + piece;
+    return (size_t)bucket * 768 + relativePiece * 64 + sq;
+}
+
+#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avx2")))
+#endif
+inline int32_t bucketedDotAVX2(const int16_t* __restrict us, const int16_t* __restrict them,
+                               const int16_t* __restrict wUs, const int16_t* __restrict wThem, int h) {
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i qa = _mm256_set1_epi16(NN_QA);
+    __m256i sum0 = zero, sum1 = zero;
+    for (int i = 0; i < h; i += 16) {
+        __m256i u = _mm256_min_epi16(_mm256_max_epi16(_mm256_load_si256((const __m256i*)(us + i)), zero), qa);
+        __m256i wu = _mm256_load_si256((const __m256i*)(wUs + i));
+        sum0 = _mm256_add_epi32(sum0, _mm256_madd_epi16(_mm256_mullo_epi16(u, wu), u));
+
+        __m256i t = _mm256_min_epi16(_mm256_max_epi16(_mm256_load_si256((const __m256i*)(them + i)), zero), qa);
+        __m256i wt = _mm256_load_si256((const __m256i*)(wThem + i));
+        sum1 = _mm256_add_epi32(sum1, _mm256_madd_epi16(_mm256_mullo_epi16(t, wt), t));
+    }
+    __m256i sum = _mm256_add_epi32(sum0, sum1);
+    __m128i s128 = _mm_add_epi32(_mm256_castsi256_si128(sum), _mm256_extracti128_si256(sum, 1));
+    s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, 0x4E));
+    s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, 0xB1));
+    return _mm_cvtsi128_si32(s128);
+}
+
+inline int32_t bucketedDotSSE2(const int16_t* __restrict us, const int16_t* __restrict them,
+                               const int16_t* __restrict wUs, const int16_t* __restrict wThem, int h) {
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i qa = _mm_set1_epi16(NN_QA);
+    __m128i sum0 = zero, sum1 = zero;
+    for (int i = 0; i < h; i += 8) {
+        __m128i u = _mm_min_epi16(_mm_max_epi16(_mm_load_si128((const __m128i*)(us + i)), zero), qa);
+        __m128i wu = _mm_load_si128((const __m128i*)(wUs + i));
+        sum0 = _mm_add_epi32(sum0, _mm_madd_epi16(_mm_mullo_epi16(u, wu), u));
+
+        __m128i t = _mm_min_epi16(_mm_max_epi16(_mm_load_si128((const __m128i*)(them + i)), zero), qa);
+        __m128i wt = _mm_load_si128((const __m128i*)(wThem + i));
+        sum1 = _mm_add_epi32(sum1, _mm_madd_epi16(_mm_mullo_epi16(t, wt), t));
+    }
+    __m128i s128 = _mm_add_epi32(sum0, sum1);
+    s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, 0x4E));
+    s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, 0xB1));
+    return _mm_cvtsi128_si32(s128);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avx2")))
+#endif
+inline void accFusedAVX2_11(const int16_t* __restrict src, int16_t* __restrict dst,
+                            const int16_t* __restrict a0, const int16_t* __restrict s0, int h) {
+    for (int i = 0; i < h; i += 16) {
+        __m256i v = _mm256_load_si256((const __m256i*)(src + i));
+        v = _mm256_add_epi16(v, _mm256_load_si256((const __m256i*)(a0 + i)));
+        v = _mm256_sub_epi16(v, _mm256_load_si256((const __m256i*)(s0 + i)));
+        _mm256_store_si256((__m256i*)(dst + i), v);
+    }
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avx2")))
+#endif
+inline void accFusedAVX2_12(const int16_t* __restrict src, int16_t* __restrict dst,
+                            const int16_t* __restrict a0, const int16_t* __restrict s0, const int16_t* __restrict s1, int h) {
+    for (int i = 0; i < h; i += 16) {
+        __m256i v = _mm256_load_si256((const __m256i*)(src + i));
+        v = _mm256_add_epi16(v, _mm256_load_si256((const __m256i*)(a0 + i)));
+        v = _mm256_sub_epi16(v, _mm256_load_si256((const __m256i*)(s0 + i)));
+        v = _mm256_sub_epi16(v, _mm256_load_si256((const __m256i*)(s1 + i)));
+        _mm256_store_si256((__m256i*)(dst + i), v);
+    }
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avx2")))
+#endif
+inline void accFusedAVX2_22(const int16_t* __restrict src, int16_t* __restrict dst,
+                            const int16_t* __restrict a0, const int16_t* __restrict a1,
+                            const int16_t* __restrict s0, const int16_t* __restrict s1, int h) {
+    for (int i = 0; i < h; i += 16) {
+        __m256i v = _mm256_load_si256((const __m256i*)(src + i));
+        v = _mm256_add_epi16(v, _mm256_load_si256((const __m256i*)(a0 + i)));
+        v = _mm256_add_epi16(v, _mm256_load_si256((const __m256i*)(a1 + i)));
+        v = _mm256_sub_epi16(v, _mm256_load_si256((const __m256i*)(s0 + i)));
+        v = _mm256_sub_epi16(v, _mm256_load_si256((const __m256i*)(s1 + i)));
+        _mm256_store_si256((__m256i*)(dst + i), v);
+    }
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avx2")))
+#endif
+inline void accAddRowAVX2(int16_t* __restrict dst, const int16_t* __restrict row, int h) {
+    for (int i = 0; i < h; i += 16)
+        _mm256_store_si256((__m256i*)(dst + i), _mm256_add_epi16(_mm256_load_si256((const __m256i*)(dst + i)), _mm256_load_si256((const __m256i*)(row + i))));
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avx2")))
+#endif
+inline void accSubRowAVX2(int16_t* __restrict dst, const int16_t* __restrict row, int h) {
+    for (int i = 0; i < h; i += 16)
+        _mm256_store_si256((__m256i*)(dst + i), _mm256_sub_epi16(_mm256_load_si256((const __m256i*)(dst + i)), _mm256_load_si256((const __m256i*)(row + i))));
+}
+#endif
+
+inline int bucketedOut(const int16_t* __restrict us, const int16_t* __restrict them, const Board& b) {
+    const BucketedNNUE& n = g_bucketedNNUE;
+    const int h = n.h;
+    const int pieceCount = popcount(b.all);
+    const int outputBucket = std::min(NN_OUTPUT_BUCKETS - 1, std::max(0, (pieceCount - 2) / 4));
+    const int16_t* weights = n.outW.data() + (size_t)outputBucket * 2 * h;
+    int64_t sum = 0;
+#if defined(__x86_64__) || defined(_M_X64)
+    if (n.simdOutSafe) {
+        sum = g_hasAVX2 ? (int64_t)bucketedDotAVX2(us, them, weights, weights + h, h)
+                        : (int64_t)bucketedDotSSE2(us, them, weights, weights + h, h);
+    } else
+#endif
+    {
+        for (int i = 0; i < h; i++) {
+            const int32_t aUs = std::min(std::max((int32_t)us[i], 0), n.qa);
+            const int32_t aThem = std::min(std::max((int32_t)them[i], 0), n.qa);
+            sum += (int64_t)aUs * aUs * weights[i];
+            sum += (int64_t)aThem * aThem * weights[h + i];
+        }
+    }
+    const int64_t value = sum / n.qa + n.outBias[outputBucket];
+    return (int)(value * n.scale / ((int64_t)n.qa * n.qb));
 }
 
 int bucketedNNUEEval(const Board& b) {
@@ -1464,6 +1663,37 @@ void accCopyAndApply(const Acc& src, Acc& dst, const Board& par, const Move& m) 
     }
 }
 
+void bucketedCopyAndApplyPersp(const int16_t* __restrict s, int16_t* __restrict d,
+                               const Board& par, const Move& m, int bucket, bool mirror, int persp) {
+    const int h = g_bucketedNNUE.h, us = par.stm, them = us ^ 1, p = par.mb[m.from];
+    int addP[2], addS[2], addSide[2], subP[2], subS[2], subSide[2], na = 0, ns = 0;
+    auto add = [&](int c, int pt, int sq) { addSide[na] = c; addP[na] = pt; addS[na] = sq; na++; };
+    auto sub = [&](int c, int pt, int sq) { subSide[ns] = c; subP[ns] = pt; subS[ns] = sq; ns++; };
+    if (m.flags & F_EP) sub(them, PAWN, us == WHITE ? m.to - 8 : m.to + 8);
+    else if (m.flags & F_CAPTURE) sub(them, par.mb[m.to], m.to);
+    sub(us, p, m.from);
+    add(us, m.promo ? m.promo : p, m.to);
+    if (m.flags & F_CASTLE) {
+        if (m.to > m.from) { sub(us, ROOK, m.to + 1); add(us, ROOK, m.to - 1); }
+        else               { sub(us, ROOK, m.to - 2); add(us, ROOK, m.to + 1); }
+    }
+    const int16_t* w1 = g_bucketedNNUE.w1.data();
+    const int16_t *ar[2] = {nullptr, nullptr}, *sr[2] = {nullptr, nullptr};
+    for (int k = 0; k < na; k++) ar[k] = w1 + bucketedIdx(bucket, mirror, addSide[k], addP[k], addS[k], persp) * h;
+    for (int k = 0; k < ns; k++) sr[k] = w1 + bucketedIdx(bucket, mirror, subSide[k], subP[k], subS[k], persp) * h;
+#if defined(__x86_64__) || defined(_M_X64)
+    if (g_hasAVX2 && (h % 16 == 0)) {
+        if (na == 1 && ns == 1) accFusedAVX2_11(s, d, ar[0], sr[0], h);
+        else if (na == 1 && ns == 2) accFusedAVX2_12(s, d, ar[0], sr[0], sr[1], h);
+        else accFusedAVX2_22(s, d, ar[0], ar[1], sr[0], sr[1], h);
+        return;
+    }
+#endif
+    if (na == 1 && ns == 1) accFused<1, 1>(s, d, ar, sr, h);
+    else if (na == 1 && ns == 2) accFused<1, 2>(s, d, ar, sr, h);
+    else accFused<2, 2>(s, d, ar, sr, h);
+}
+
 // From-scratch evaluation (used by the CLI "eval" mode and as the reference in NNUE_CHECK builds).
 int nnueEvalFull(const Board& b) {
     if (g_useNNUE768) return nnue768Eval(b);
@@ -1510,9 +1740,17 @@ inline int fromTT(int score, int ply) {
 }
 struct TT {
     struct Slot { std::atomic<U64> x{0}, d{0}; };
-    std::unique_ptr<Slot[]> t;
+    struct alignas(64) Cluster { Slot s[4]; };
+    static_assert(sizeof(Cluster) == 64, "TT Cluster must fit one 64-byte cache line");
+    Cluster* t = nullptr;
     size_t n = 0;
-    std::atomic<uint8_t> gen{0};  // read by every search thread, bumped once per search
+    std::atomic<uint8_t> gen{1};  // 1..63 so a valid packed entry always has gf >= 4 (d != 0)
+    TT() = default;
+    TT(const TT&) = delete;
+    TT& operator=(const TT&) = delete;
+    ~TT() {
+        if (t) ::operator delete(t, std::align_val_t(64));
+    }
     static U64 pack(const TTEntry& e) {
         return (U64)e.move.from | ((U64)e.move.to << 8) | ((U64)e.move.promo << 16) | ((U64)e.move.flags << 24) |
                ((U64)(uint16_t)e.score << 32) | ((U64)(uint8_t)e.depth << 48) | ((U64)e.gf << 56);
@@ -1525,40 +1763,60 @@ struct TT {
     }
     size_t idx(U64 key) const { return (size_t)(((unsigned __int128)key * n) >> 64); }
     void resize(size_t mb) {
-        n = std::max<size_t>(1024, mb * 1024 * 1024 / sizeof(Slot));
-        t.reset(new Slot[n]);
-        gen.store(0, std::memory_order_relaxed);
+        if (t) { ::operator delete(t, std::align_val_t(64)); t = nullptr; }
+        n = std::max<size_t>(256, mb * 1024 * 1024 / sizeof(Cluster));
+        t = static_cast<Cluster*>(::operator new(n * sizeof(Cluster), std::align_val_t(64)));
+        for (size_t i = 0; i < n; i++) new (&t[i]) Cluster();
+        gen.store(1, std::memory_order_relaxed);
     }
     void clear() {
-        for (size_t i = 0; i < n; i++) { t[i].x.store(0, std::memory_order_relaxed); t[i].d.store(0, std::memory_order_relaxed); }
-        gen.store(0, std::memory_order_relaxed);
+        for (size_t i = 0; i < n; i++)
+            for (int k = 0; k < 4; k++) {
+                t[i].s[k].x.store(0, std::memory_order_relaxed);
+                t[i].s[k].d.store(0, std::memory_order_relaxed);
+            }
+        gen.store(1, std::memory_order_relaxed);
     }
-    void newSearch() { gen.store((gen.load(std::memory_order_relaxed) + 1) & 63, std::memory_order_relaxed); }
+    void newSearch() {
+        uint8_t g = gen.load(std::memory_order_relaxed);
+        gen.store((uint8_t)((g % 63) + 1), std::memory_order_relaxed);
+    }
     void prefetch(U64 key) const { __builtin_prefetch(&t[idx(key)]); }
     bool probe(U64 key, TTEntry& out) const {
-        const Slot& s = t[idx(key)];
-        U64 d = s.d.load(std::memory_order_relaxed), x = s.x.load(std::memory_order_relaxed);
-        if ((x ^ d) != key) return false;
-        out = unpack(d);
-        return true;
+        const Cluster& cl = t[idx(key)];
+        for (int k = 0; k < 4; k++) {
+            U64 d = cl.s[k].d.load(std::memory_order_relaxed), x = cl.s[k].x.load(std::memory_order_relaxed);
+            if (d != 0 && (x ^ d) == key) {
+                out = unpack(d);
+                return true;
+            }
+        }
+        return false;
     }
     void store(U64 key, const Move& m, int score, int depth, int flag) {
-        Slot& s = t[idx(key)];
-        U64 od = s.d.load(std::memory_order_relaxed), ox = s.x.load(std::memory_order_relaxed);
-        const U64 oldKey = ox ^ od;
-        const bool same = oldKey == key;
-        const TTEntry old = unpack(od);
+        Cluster& cl = t[idx(key)];
         const uint8_t g = gen.load(std::memory_order_relaxed);
-        // Don't let a shallow result evict a much deeper one that was stored during this search.
-        if (!same && oldKey != 0 && (old.gf >> 2) == g && depth + 4 < old.depth) return;
-        if (same && flag != TT_EXACT && depth + 2 < old.depth) return;
+        int victim = 0, worstVal = INT32_MAX;
+        U64 victimOd = 0;
+        bool same = false;
+        for (int k = 0; k < 4; k++) {
+            U64 od = cl.s[k].d.load(std::memory_order_relaxed), ox = cl.s[k].x.load(std::memory_order_relaxed);
+            if (od == 0) { victim = k; victimOd = 0; same = false; break; }
+            if ((ox ^ od) == key) { victim = k; victimOd = od; same = true; break; }
+            const TTEntry old = unpack(od);
+            const int age = (63 + (int)g - (int)(old.gf >> 2)) % 63;
+            const int val = (int)old.depth - 4 * age + ((old.gf & 3) == TT_EXACT ? 2 : 0);
+            if (val < worstVal) { worstVal = val; victim = k; victimOd = od; }
+        }
+        const TTEntry old = unpack(victimOd);
+        if (same && flag != TT_EXACT && (old.gf >> 2) == g && depth + 2 < old.depth) return;
         TTEntry e;
         e.move = (m.from != m.to || !same) ? m : old.move;
         e.score = (int16_t)score; e.depth = (int8_t)std::min(depth, 100);
         e.gf = (uint8_t)((g << 2) | flag);
         const U64 nd = pack(e);
-        s.d.store(nd, std::memory_order_relaxed);
-        s.x.store(key ^ nd, std::memory_order_relaxed);
+        cl.s[victim].d.store(nd, std::memory_order_relaxed);
+        cl.s[victim].x.store(key ^ nd, std::memory_order_relaxed);
     }
 };
 
@@ -1612,16 +1870,34 @@ struct Search {
     int16_t contHist[6][64][6][64];  // [prev piece][prev to][piece][to]
     int16_t capHist[6][64][6];       // [piece][to][victim]
     int16_t corrHist[2][16384];      // eval correction in 1/16 cp: [side to move][pawn-structure hash]
+    int16_t nonPawnCorr[2][2][16384]; // [side to move][piece color][non-pawn hash]
     Move counter[64][64];            // refutation of the opponent's previous move (indexed by its from/to)
     int evalStack[MAX_PLY + 4];      // static eval per ply (-INF while in check): used for "improving"
+    int dblExt[MAX_PLY + 4] = {};    // double-extension count along current search path
     int mvPiece[MAX_PLY + 4], mvTo[MAX_PLY + 4];  // piece / target square of the move made at each ply (NO_PIECE = null)
+    int completedDepth = 0, completedScore = -INF;
+    Move completedMove;
     U64 rootNodes[64][64];           // nodes spent below each root move in the current iteration
     int rootDepth = 0;
     Move pv[MAX_PLY + 2][MAX_PLY + 2];
     int pvLen[MAX_PLY + 2];
     Move iterBest, pvMove;
-    struct AccNode { Acc acc; const Board* bd = nullptr; Move mv; bool isNull = false, valid = false; uint32_t gen = 0; };
+    struct AccNode {
+        Acc acc;
+        const Board* bd = nullptr;
+        Move mv;
+        bool isNull = false, valid = false;
+        uint32_t gen = 0;
+        bool bValid[2] = {false, false};
+        uint32_t bGen[2] = {0, 0};
+    };
     AccNode ast[MAX_PLY + 8];  // lazily-built accumulator per ply
+    struct FinnyEntry {
+        alignas(64) int16_t v[NN_MAXH];
+        U64 pc[2][6] = {};
+        uint32_t gen = 0;
+    };
+    FinnyEntry finny[2][2][NN_BUCKETS];
     int rootBest = -INF;
     int lastScore = 0;  // score (side-to-move view) of the last completed iteration
     bool hasPv = false;
@@ -1654,6 +1930,82 @@ struct Search {
         }
         n.valid = true; n.gen = g_nnGen;
     }
+    void finnyRefreshPersp(int16_t* __restrict dst, const Board& b, int bucket, bool mirror, int persp) {
+        const BucketedNNUE& n = g_bucketedNNUE;
+        const int h = n.h;
+        FinnyEntry& fe = finny[persp][mirror ? 1 : 0][bucket];
+        if (fe.gen != g_nnGen) {
+            std::memcpy(fe.v, n.b1.data(), (size_t)h * sizeof(int16_t));
+            std::memset(fe.pc, 0, sizeof fe.pc);
+            fe.gen = g_nnGen;
+        }
+        const int16_t* w1 = n.w1.data();
+        for (int color = 0; color < 2; color++) {
+            for (int piece = 0; piece < 6; piece++) {
+                const U64 curBB = b.pc[color][piece];
+                const U64 oldBB = fe.pc[color][piece];
+                if (curBB == oldBB) continue;
+                U64 added = curBB & ~oldBB;
+                U64 removed = oldBB & ~curBB;
+                while (added) {
+                    const int sq = popLsb(added);
+                    const int16_t* __restrict row = w1 + bucketedIdx(bucket, mirror, color, piece, sq, persp) * h;
+#if defined(__x86_64__) || defined(_M_X64)
+                    if (g_hasAVX2 && (h % 16 == 0)) accAddRowAVX2(fe.v, row, h);
+                    else
+#endif
+                        for (int i = 0; i < h; i++) fe.v[i] = (int16_t)(fe.v[i] + row[i]);
+                }
+                while (removed) {
+                    const int sq = popLsb(removed);
+                    const int16_t* __restrict row = w1 + bucketedIdx(bucket, mirror, color, piece, sq, persp) * h;
+#if defined(__x86_64__) || defined(_M_X64)
+                    if (g_hasAVX2 && (h % 16 == 0)) accSubRowAVX2(fe.v, row, h);
+                    else
+#endif
+                        for (int i = 0; i < h; i++) fe.v[i] = (int16_t)(fe.v[i] - row[i]);
+                }
+                fe.pc[color][piece] = curBB;
+            }
+        }
+        std::memcpy(dst, fe.v, (size_t)h * sizeof(int16_t));
+    }
+
+    void ensureBucketedPersp(int ply, const Board& b, int persp) {
+        AccNode& target = ast[ply];
+        if (target.bValid[persp] && target.bGen[persp] == g_nnGen) return;
+        int bucket; bool mirror;
+        kingBucketInfo(b, persp, bucket, mirror);
+        int start = ply;
+        while (start > 0 && ast[start - 1].bd != nullptr) {
+            const Board& par = *ast[start - 1].bd;
+            if (!ast[start].isNull && par.stm == persp && par.mb[ast[start].mv.from] == KING) {
+                int pBucket; bool pMirror;
+                kingBucketInfo(par, persp, pBucket, pMirror);
+                if (pBucket != bucket || pMirror != mirror) break;
+            }
+            start--;
+            if (ast[start].bValid[persp] && ast[start].bGen[persp] == g_nnGen) break;
+        }
+        if (!(ast[start].bValid[persp] && ast[start].bGen[persp] == g_nnGen)) {
+            const Board& sb = (start == ply) ? b : *ast[start].bd;
+            finnyRefreshPersp(ast[start].acc.v[persp], sb, bucket, mirror, persp);
+            ast[start].bValid[persp] = true;
+            ast[start].bGen[persp] = g_nnGen;
+        }
+        const size_t bytes = (size_t)g_bucketedNNUE.h * sizeof(int16_t);
+        for (int k = start + 1; k <= ply; k++) {
+            if (ast[k].isNull) {
+                std::memcpy(ast[k].acc.v[persp], ast[k - 1].acc.v[persp], bytes);
+            } else {
+                bucketedCopyAndApplyPersp(ast[k - 1].acc.v[persp], ast[k].acc.v[persp],
+                                          *ast[k - 1].bd, ast[k].mv, bucket, mirror, persp);
+            }
+            ast[k].bValid[persp] = true;
+            ast[k].bGen[persp] = g_nnGen;
+        }
+    }
+
     int eval(const Board& b, int ply) {
         if (!g_useNNUE) {
             const int connected = (g_feat & 8192) ? connectedPawnScore(b) : 0;
@@ -1662,8 +2014,19 @@ struct Search {
         }
         if (insufficientMaterial(b)) return 0;
         int nnueScore;
-        if (g_useBucketedNNUE || g_useNNUE768) {
+        if (g_useNNUE768 || (g_useBucketedNNUE && !g_bucketedNNUE.int16Safe)) {
             nnueScore = nnueEvalFull(b);
+        } else if (g_useBucketedNNUE) {
+            ensureBucketedPersp(ply, b, WHITE);
+            ensureBucketedPersp(ply, b, BLACK);
+            nnueScore = bucketedOut(ast[ply].acc.v[b.stm], ast[ply].acc.v[b.stm ^ 1], b);
+#ifdef NNUE_CHECK
+            const int ref = nnueEvalFull(b);
+            if (nnueScore != ref) {
+                std::cerr << "BUCKETED NNUE MISMATCH at ply " << ply << ": got " << nnueScore << " expected " << ref << "\n";
+                std::abort();
+            }
+#endif
         } else {
             ensureAcc(ply, b);
 #ifdef NNUE_CHECK
@@ -1681,7 +2044,7 @@ struct Search {
     }
     void setChild(int ply, const Move& m, bool isNull) {  // describe how ply+1 follows from ply
         AccNode& c = ast[ply + 1];
-        c.valid = false; c.mv = m; c.isNull = isNull;
+        c.valid = false; c.bValid[0] = false; c.bValid[1] = false; c.mv = m; c.isNull = isNull;
     }
 
     bool isRepetition(const Board& b) const {
@@ -1697,10 +2060,12 @@ struct Search {
         std::fill(&capHist[0][0][0], &capHist[0][0][0] + 6 * 64 * 6, (int16_t)0);
         for (auto& row : counter) for (auto& mv : row) mv = Move();
         std::fill(&corrHist[0][0], &corrHist[0][0] + 2 * 16384, (int16_t)0);
+        std::fill(&nonPawnCorr[0][0][0], &nonPawnCorr[0][0][0] + 2 * 2 * 16384, (int16_t)0);
     }
 
     int scoreMove(const Board& b, const Move& m, int ply, const Move* tm = nullptr, const Move* cm = nullptr,
-                  const int16_t (*c1)[64] = nullptr, const int16_t (*c2)[64] = nullptr) const {
+                  const int16_t (*c1)[64] = nullptr, const int16_t (*c2)[64] = nullptr,
+                  const int16_t (*c4)[64] = nullptr) const {
         static const int ord[6] = {1, 3, 3, 5, 9, 10};
         if (ply == 0 && hasPv && sameMove(m, pvMove)) return 3000000;
         if (tm && sameMove(m, *tm)) return 2000000;
@@ -1718,19 +2083,17 @@ struct Search {
         if (sameMove(m, killers[ply][1])) return 79000;
         if (cm && sameMove(m, *cm)) return 78000;
         int s = hist[b.stm][m.from][m.to];
-        if (c1 || c2) {
+        if (c1 || c2 || c4) {
             const int p = b.mb[m.from];
             if (c1) s += c1[p][m.to];
             if (c2) s += c2[p][m.to];
+            if (c4) s += c4[p][m.to] / 2;
         }
         return s;
     }
 
-    static inline int pawnIdx(const Board& b) {
-        U64 k = (b.pc[WHITE][PAWN] * 0x9E3779B97F4A7C15ULL) ^ (b.pc[BLACK][PAWN] * 0xC2B2AE3D27D4EB4FULL);
-        k ^= k >> 31; k *= 0xD6E8FEB86659FD93ULL;
-        return (int)(k >> 50);
-    }
+    static inline int pawnIdx(const Board& b) { return (int)(b.pawnKey & 16383); }
+    static inline int nonPawnIdx(const Board& b, int c) { return (int)(b.nonPawnKey[c] & 16383); }
 
     static void pickBest(MoveList& ml, int* sc, int i) {
         int bi = i;
@@ -1748,7 +2111,11 @@ struct Search {
         bool check = b.inCheck(b.stm);
         if (ply > 0) {
             if (isRepetition(b)) return drawScore(b);
-            if (b.half >= 100 && !check) return drawScore(b);
+            if (b.half >= 100) {
+                if (!check) return drawScore(b);
+                MoveList lm; b.genLegal(lm);
+                return lm.n == 0 ? -MATE + ply : drawScore(b);
+            }
         }
         if (insufficientMaterial(b)) return drawScore(b);
         if (ply >= MAX_PLY) {
@@ -1832,10 +2199,16 @@ struct Search {
         if ((nodes++ & 2047) == 0) checkTime();
         if (stopped) return 0;
         const bool hasExcl = excluded.from != excluded.to;
+        if (ply == 0) dblExt[0] = 0;
+        else if (!hasExcl) dblExt[ply] = dblExt[ply - 1];
         bool check = b.inCheck(b.stm);
         if (ply > 0) {
             if (isRepetition(b)) return drawScore(b);
-            if (b.half >= 100 && !check) return drawScore(b);  // (in check the position might be mate: keep searching)
+            if (b.half >= 100) {
+                if (!check) return drawScore(b);
+                MoveList lm; b.genLegal(lm);
+                return lm.n == 0 ? -MATE + ply : drawScore(b);
+            }
         }
         if (insufficientMaterial(b)) return drawScore(b);
         if (ply >= MAX_PLY) {
@@ -1889,8 +2262,12 @@ struct Search {
 
         const bool noMate = beta < MATE - MAX_PLY && alpha > -(MATE - MAX_PLY);
         int staticEval = check ? -INF : eval(b, ply);
-        if ((g_feat & 65536) && !check)
-            staticEval += std::max(-64, std::min(64, corrHist[b.stm][pawnIdx(b)] / 16));
+        if ((g_feat & 65536) && !check) {
+            const int corr = (2 * (int)corrHist[b.stm][pawnIdx(b)] +
+                              (int)nonPawnCorr[b.stm][WHITE][nonPawnIdx(b, WHITE)] +
+                              (int)nonPawnCorr[b.stm][BLACK][nonPawnIdx(b, BLACK)]) / 32;
+            staticEval += std::max(-80, std::min(80, corr));
+        }
         evalStack[ply] = staticEval;
         int pruneEval = staticEval;
         if ((g_feat & 131072) && !check && ttHit && std::abs(ttScore) < MATE - MAX_PLY &&
@@ -1898,6 +2275,12 @@ struct Search {
             pruneEval = ttScore;
         const bool improving = (g_feat & 1) && !check && ply >= 2 && evalStack[ply - 2] != -INF && staticEval > evalStack[ply - 2];
         if (!check && !isPv && noMate) {
+            // Razoring: static eval is far below alpha at shallow depth -> verify with qsearch and prune if still <= alpha.
+            if (!hasExcl && depth <= 3 && staticEval + 150 + 250 * depth <= alpha) {
+                const int rScore = qsearch(b, alpha, alpha + 1, ply);
+                if (stopped) return 0;
+                if (rScore <= alpha) return rScore;
+            }
             // Reverse futility: static eval is far above beta at shallow depth -> assume fail-high.
             if (depth <= 5 && pruneEval - 110 * depth + (improving ? 60 : 0) >= beta) return pruneEval;
             // Null move: give the opponent a free move; if we still beat beta, prune.
@@ -1949,12 +2332,14 @@ struct Search {
             }
         }
 
-        // Continuation-history tables of the moves 1 and 2 plies back (ours and the opponent's).
+        // Continuation-history tables of the moves 1, 2, and 4 plies back.
         int16_t (*c1)[64] = nullptr;
         int16_t (*c2)[64] = nullptr;
+        int16_t (*c4)[64] = nullptr;
         if (g_feat & 32) {
             if (ply >= 1 && mvPiece[ply - 1] != NO_PIECE) c1 = contHist[mvPiece[ply - 1]][mvTo[ply - 1]];
             if (ply >= 2 && mvPiece[ply - 2] != NO_PIECE) c2 = contHist[mvPiece[ply - 2]][mvTo[ply - 2]];
+            if (ply >= 4 && mvPiece[ply - 4] != NO_PIECE) c4 = contHist[mvPiece[ply - 4]][mvTo[ply - 4]];
         }
 
         Move cmv;
@@ -1982,7 +2367,7 @@ struct Search {
                 firstIdx = 1;
             }
             const Move* orderTT = (ttPseudo && !staged) ? &ttMove : nullptr;
-            for (int k = firstIdx; k < ml.n; k++) sc[k] = scoreMove(b, ml.m[k], ply, orderTT, hasCm ? &cmv : nullptr, c1, c2);
+            for (int k = firstIdx; k < ml.n; k++) sc[k] = scoreMove(b, ml.m[k], ply, orderTT, hasCm ? &cmv : nullptr, c1, c2, c4);
         };
 
         const bool singularOK = !hasExcl && (g_feat & 256) && ply > 0 && ply < 2 * rootDepth && staged && depth >= 8 &&
@@ -2020,6 +2405,7 @@ struct Search {
                 hs = hist[b.stm][m.from][m.to];
                 if (c1) hs += c1[mover][m.to];
                 if (c2) hs += c2[mover][m.to];
+                if (c4) hs += c4[mover][m.to] / 2;
             }
 
             // Shallow-depth pruning (never before the first legal move, never in PV/check/mate-score nodes).
@@ -2028,8 +2414,9 @@ struct Search {
                     if (depth <= 3 && legal >= ((g_feat & 1) ? (improving ? 5 : 3) : 4) + depth * depth) continue;  // late move pruning
                     if (depth <= 3 && pruneEval + 90 + 90 * depth <= alpha) continue;   // futility
                     if ((g_feat & 128) && depth <= 4 && hs < -1800 * depth) continue;     // history pruning
+                    if (depth <= 3 && b.attacked(m.to, b.stm ^ 1) && see(b, m) < -30 * depth * depth) continue;  // quiet SEE pruning
                 } else if (!quiet && !givesCheck && !m.promo && depth <= 4 && see(b, m) < -80 * depth) {
-                    continue;                                                              // SEE pruning
+                    continue;                                                              // capture SEE pruning
                 }
             }
 
@@ -2039,8 +2426,10 @@ struct Search {
                 const int sBeta = ttScore - 2 * depth;
                 const int s = negamax(b, (depth - 1) / 2, sBeta - 1, sBeta, ply, false, prev, cutNode, m);
                 if (stopped) return 0;
-                if (s < sBeta) ext = 1;
-                else if (sBeta >= beta) return sBeta;  // multi-cut: even without the hash move we beat beta
+                if (s < sBeta) {
+                    ext = (!isPv && s < sBeta - 25 && dblExt[ply] < 6) ? 2 : 1;
+                    if (ext == 2) dblExt[ply]++;
+                } else if (sBeta >= beta) return sBeta;  // multi-cut: even without the hash move we beat beta
                 else if (ttScore >= beta) ext = -1;
             }
 
@@ -2056,12 +2445,14 @@ struct Search {
             } else {
                 // Late move reduction for quiet, non-checking moves, then PVS zero-window search.
                 int r = 0;
-                if (depth >= 3 && legal > 3 && !check && quiet && !givesCheck) {
+                if (depth >= 3 && legal > (isPv ? 3 : 2) && !check && quiet && !givesCheck) {
                     r = lmrTable[std::min(depth, 63)][std::min(legal, 63)];
                     if (isPv) r--;
                     if ((g_feat & 1) && !improving) r++;
                     if (g_feat & 2) r -= std::max(-2, std::min(2, hs / 4096));
                     if ((g_feat & 512) && cutNode) r++;
+                    if (sameMove(m, killers[ply][0]) || sameMove(m, killers[ply][1]) || (hasCm && sameMove(m, cmv))) r--;
+                    if (hasTT && (ttMove.flags & (F_CAPTURE | F_EP))) r++;
                     r = std::max(0, std::min(r, newDepth - 1));
                 }
                 score = -negamax(c, newDepth - r, -alpha - 1, -alpha, ply + 1, true, &m, !cutNode);
@@ -2097,6 +2488,11 @@ struct Search {
                             updateHist(c2[mover][m.to], bonus);
                             for (int q = 0; q < nq; q++) updateHist(c2[b.mb[quiets[q].from]][quiets[q].to], -bonus);
                         }
+                        if (c4) {
+                            const int b4 = bonus / 2;
+                            updateHist(c4[mover][m.to], b4);
+                            for (int q = 0; q < nq; q++) updateHist(c4[b.mb[quiets[q].from]][quiets[q].to], -b4);
+                        }
                     }
                     if (g_feat & 64) {
                         if (capture) updateHist(capHist[mover][m.to][(m.flags & F_EP) ? PAWN : b.mb[m.to]], bonus);
@@ -2115,9 +2511,15 @@ struct Search {
             if ((g_feat & 65536) && !check && std::abs(best) < MATE - MAX_PLY &&
                 (bestMove.from == bestMove.to || isQuiet(bestMove)) &&
                 !(flag == TT_LOWER && best <= staticEval) && !(flag == TT_UPPER && best >= staticEval)) {
-                int16_t& e = corrHist[b.stm][pawnIdx(b)];
                 const int resid = std::max(-64, std::min(64, best - staticEval));
-                e = (int16_t)std::max(-1024, std::min(1024, (int)e + resid * std::min(depth, 12) / 4));
+                const int delta = resid * std::min(depth, 12) / 4;
+                auto updCorr = [&](int16_t& e) {
+                    int next = (int)e + delta - (int)e * std::abs(delta) / 1024;
+                    e = (int16_t)std::max(-1024, std::min(1024, next));
+                };
+                updCorr(corrHist[b.stm][pawnIdx(b)]);
+                updCorr(nonPawnCorr[b.stm][WHITE][nonPawnIdx(b, WHITE)]);
+                updCorr(nonPawnCorr[b.stm][BLACK][nonPawnIdx(b, BLACK)]);
             }
             tt->store(b.key, flag == TT_UPPER ? Move() : bestMove, toTT(best, ply), depth, flag);
         }
@@ -2134,6 +2536,7 @@ struct Search {
     Move think(const Board& root, int maxDepth, double softMs, double hardMsIn) {
         rootColor = root.stm;
         nodes = 0; stopped = false; hasPv = false; hardMs = hardMsIn; lastScore = 0;
+        completedDepth = 0; completedScore = -INF; completedMove = Move();
         if (g_feat & 16) {  // keep what was learned earlier in the game, but age it
             for (int* p = &hist[0][0][0]; p != &hist[0][0][0] + 2 * 64 * 64; ++p) *p /= 2;
             for (int16_t* p = &contHist[0][0][0][0]; p != &contHist[0][0][0][0] + 6 * 64 * 6 * 64; ++p) *p /= 2;
@@ -2146,7 +2549,7 @@ struct Search {
         for (auto& k : killers) k[0] = k[1] = Move();
         if (!isHelper) tt->newSearch();
         t0 = std::chrono::steady_clock::now();
-        ast[0].valid = false;
+        ast[0].valid = false; ast[0].bValid[0] = false; ast[0].bValid[1] = false;
 
         MoveList legalMoves;
         root.genLegal(legalMoves);
@@ -2207,12 +2610,29 @@ struct Search {
             }
             if (stopped) {
                 // A partial iteration is only trustworthy if some root move already beat the window's alpha.
-                if (rootBest > alpha) best = iterBest;
+                if (rootBest > alpha && !sameMove(best, iterBest)) {
+                    best = iterBest;
+                    if (verbose) {
+                        double ms = elapsedMs();
+                        const U64 totalNodes = nodes + g_helperNodes.load(std::memory_order_relaxed);
+                        std::ostringstream os;
+                        os << "info depth " << d << " score ";
+                        if (std::abs(rootBest) >= MATE - MAX_PLY)
+                            os << "mate " << (rootBest > 0 ? (MATE - rootBest + 1) / 2 : -(MATE + rootBest) / 2);
+                        else
+                            os << "cp " << std::max(-20000, std::min(20000, rootBest));
+                        os << " nodes " << totalNodes << " nps " << (U64)(totalNodes * 1000.0 / std::max(ms, 1.0))
+                           << " time " << (long long)ms << " pv " << moveStr(best);
+                        emit(os.str());
+                    }
+                }
                 break;
             }
             best = pvMove = iterBest;
             hasPv = true;
-            const int scoreDrop = prevScore - score;
+            completedDepth = d; completedMove = best; completedScore = score;
+            const int scoreDrop = d >= 2 ? (prevScore - score) : 0;
+            const int scoreSwing = d >= 2 ? std::abs(score - prevScore) : 0;
             prevScore = score;
             lastScore = score;
             stability = sameMove(best, prevBest) ? stability + 1 : 0;
@@ -2238,13 +2658,15 @@ struct Search {
             prevMs = ms;
             double soft = softMs;
             if ((g_feat & 1024) && softMs < 1e17 && d >= 6) {
-                // Spend less when the best move is stable and dominates the root, more when it keeps changing
-                // or the score is falling.
-                static const double stab[5] = {1.40, 1.20, 1.00, 0.90, 0.80};
+                // Spend less when the best move is stable and dominates the root, more under uncertainty
+                // (best move flips, falling evaluation, or large score swings).
+                static const double stab[5] = {1.42, 1.20, 1.00, 0.88, 0.76};
                 const U64 tot = nodes - nodes0;
                 const double frac = tot ? (double)rootNodes[best.from][best.to] / (double)tot : 0.5;
-                double scale = stab[std::min(stability, 4)] * std::max(0.55, std::min(1.5, 1.55 - frac));
+                double scale = stab[std::min(stability, 4)] * std::max(0.50, std::min(1.55, 1.55 - frac));
                 if (scoreDrop > 15) scale *= 1.0 + std::min(scoreDrop, 80) / 100.0;
+                else if (scoreSwing > 30) scale *= 1.0 + std::min(scoreSwing - 20, 50) / 160.0;
+                if (stability >= 4 && frac > 0.85 && scoreSwing <= 8) scale *= 0.85;
                 soft = softMs * scale;
             }
             // Next depth usually costs ~2.5x the last one: skip it if it would not finish in time.
@@ -2312,7 +2734,7 @@ void uciLoop() {
         std::string cmd;
         is >> cmd;
         if (cmd == "uci") {
-            emit("id name BitChess 0.9.1\nid author you\noption name Hash type spin default 32 min 1 max 32768\n"
+            emit("id name BitChess 0.9.2\nid author you\noption name Hash type spin default 32 min 1 max 32768\n"
                  "option name Threads type spin default 1 min 1 max 64\n"
                  "option name Move Overhead type spin default 10 min 0 max 5000\n"
                  "option name Clear Hash type button\n"
@@ -2476,6 +2898,47 @@ void uciLoop() {
                 Move m = searcher.think(root, depth, soft, hard);
                 g_helperStop = true;
                 for (auto& t : helperThreads) t.join();
+                if (!restrictRootMoves && !g_helpers.empty() && searcher.completedDepth > 0 &&
+                    std::abs(searcher.completedScore) < MATE - MAX_PLY) {
+                    std::vector<const Search*> threads = {&searcher};
+                    int minScore = searcher.completedScore;
+                    for (const auto& h : g_helpers) {
+                        if (h && h->completedDepth > 0 && h->completedMove.from != h->completedMove.to) {
+                            threads.push_back(h.get());
+                            minScore = std::min(minScore, h->completedScore);
+                        }
+                    }
+                    // If any helper found a forced mate while main didn't, prefer the fastest mate.
+                    const Search* mateThread = nullptr;
+                    for (const Search* th : threads) {
+                        if (th->completedScore >= MATE - MAX_PLY &&
+                            (!mateThread || th->completedScore > mateThread->completedScore))
+                            mateThread = th;
+                    }
+                    if (mateThread) {
+                        m = mateThread->completedMove;
+                    } else if (threads.size() > 1) {
+                        int64_t votes[64][64] = {};
+                        int maxDepthForMove[64][64] = {};
+                        for (size_t idx = 0; idx < threads.size(); idx++) {
+                            const Search* th = threads[idx];
+                            const Move cm = th->completedMove;
+                            const int64_t w = (int64_t)(th->completedScore - minScore + 14) * std::max(1, th->completedDepth)
+                                              + (idx == 0 ? 2 * th->completedDepth : 0);
+                            votes[cm.from][cm.to] += w;
+                            maxDepthForMove[cm.from][cm.to] = std::max(maxDepthForMove[cm.from][cm.to], th->completedDepth);
+                        }
+                        int64_t bestVotes = votes[m.from][m.to];
+                        for (const Search* th : threads) {
+                            const Move cm = th->completedMove;
+                            if (votes[cm.from][cm.to] > bestVotes &&
+                                maxDepthForMove[cm.from][cm.to] >= searcher.completedDepth) {
+                                bestVotes = votes[cm.from][cm.to];
+                                m = cm;
+                            }
+                        }
+                    }
+                }
                 searcher.rootMovesRestricted = false;
                 searcher.rootMoves.clear();
                 if (infinite)  // UCI: an infinite search must not report until "stop"
