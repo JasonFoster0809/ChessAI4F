@@ -1878,7 +1878,7 @@ struct Search {
     int completedDepth = 0, completedScore = -INF;
     Move completedMove;
     U64 rootNodes[64][64];           // nodes spent below each root move in the current iteration
-    int rootDepth = 0;
+    int rootDepth = 0, rootKeyIdx = 0;
     Move pv[MAX_PLY + 2][MAX_PLY + 2];
     int pvLen[MAX_PLY + 2];
     Move iterBest, pvMove;
@@ -2048,9 +2048,14 @@ struct Search {
     }
 
     bool isRepetition(const Board& b) const {
-        int n = (int)keys.size();
-        for (int i = n - 3; i >= 0 && i >= n - 1 - b.half; i -= 2)
-            if (keys[i] == b.key) return true;
+        const int n = (int)keys.size();
+        int hits = 0;
+        for (int i = n - 3; i >= 0 && i >= n - 1 - b.half; i -= 2) {
+            if (keys[i] == b.key) {
+                if (i >= rootKeyIdx) return true;  // 2-fold cycle strictly inside the search tree
+                if (++hits >= 2) return true;      // true 3-fold repetition against pre-root history
+            }
+        }
         return false;
     }
 
@@ -2065,7 +2070,7 @@ struct Search {
 
     int scoreMove(const Board& b, const Move& m, int ply, const Move* tm = nullptr, const Move* cm = nullptr,
                   const int16_t (*c1)[64] = nullptr, const int16_t (*c2)[64] = nullptr,
-                  const int16_t (*c4)[64] = nullptr) const {
+                  const int16_t (*c4)[64] = nullptr, U64 enemyPawnAtt = 0) const {
         static const int ord[6] = {1, 3, 3, 5, 9, 10};
         if (ply == 0 && hasPv && sameMove(m, pvMove)) return 3000000;
         if (tm && sameMove(m, *tm)) return 2000000;
@@ -2082,12 +2087,14 @@ struct Search {
         if (sameMove(m, killers[ply][0])) return 80000;
         if (sameMove(m, killers[ply][1])) return 79000;
         if (cm && sameMove(m, *cm)) return 78000;
+        const int p = b.mb[m.from];
         int s = hist[b.stm][m.from][m.to];
-        if (c1 || c2 || c4) {
-            const int p = b.mb[m.from];
-            if (c1) s += c1[p][m.to];
-            if (c2) s += c2[p][m.to];
-            if (c4) s += c4[p][m.to] / 2;
+        if (c1) s += c1[p][m.to];
+        if (c2) s += c2[p][m.to];
+        if (c4) s += c4[p][m.to] / 2;
+        if (enemyPawnAtt && p != PAWN && p != KING) {
+            if (enemyPawnAtt & bit(m.to)) s -= 8000;
+            else if (enemyPawnAtt & bit(m.from)) s += 4000;
         }
         return s;
     }
@@ -2238,7 +2245,7 @@ struct Search {
                 hasTT = ttMove.from != ttMove.to;
                 ttHit = true;
                 ttScore = fromTT(te.score, ply); ttDepth = te.depth; ttFlag = te.gf & 3;
-                if (!hasExcl && ply > 0 && !isPv && ttDepth >= depth) {
+                if (!hasExcl && ply > 0 && !isPv && b.half < 90 && ttDepth >= depth) {
                     if (ttFlag == TT_EXACT || (ttFlag == TT_LOWER && ttScore >= beta) || (ttFlag == TT_UPPER && ttScore <= alpha))
                         return ttScore;
                 }
@@ -2273,7 +2280,10 @@ struct Search {
         if ((g_feat & 131072) && !check && ttHit && std::abs(ttScore) < MATE - MAX_PLY &&
             (ttFlag == TT_EXACT || (ttFlag == TT_LOWER && ttScore > staticEval) || (ttFlag == TT_UPPER && ttScore < staticEval)))
             pruneEval = ttScore;
-        const bool improving = (g_feat & 1) && !check && ply >= 2 && evalStack[ply - 2] != -INF && staticEval > evalStack[ply - 2];
+        const bool improving = (g_feat & 1) && !check &&
+            (ply >= 2 && evalStack[ply - 2] != -INF ? staticEval > evalStack[ply - 2]
+           : ply >= 4 && evalStack[ply - 4] != -INF ? staticEval > evalStack[ply - 4]
+                                                    : false);
         if (!check && !isPv && noMate) {
             // Razoring: static eval is far below alpha at shallow depth -> verify with qsearch and prune if still <= alpha.
             if (!hasExcl && depth <= 3 && staticEval + 150 + 250 * depth <= alpha) {
@@ -2367,13 +2377,16 @@ struct Search {
                 firstIdx = 1;
             }
             const Move* orderTT = (ttPseudo && !staged) ? &ttMove : nullptr;
-            for (int k = firstIdx; k < ml.n; k++) sc[k] = scoreMove(b, ml.m[k], ply, orderTT, hasCm ? &cmv : nullptr, c1, c2, c4);
+            const U64 enemyPawnAtt = pawnAttacksBB(b.stm ^ 1, b.pc[b.stm ^ 1][PAWN]);
+            for (int k = firstIdx; k < ml.n; k++)
+                sc[k] = scoreMove(b, ml.m[k], ply, orderTT, hasCm ? &cmv : nullptr, c1, c2, c4, enemyPawnAtt);
         };
 
         const bool singularOK = !hasExcl && (g_feat & 256) && ply > 0 && ply < 2 * rootDepth && staged && depth >= 8 &&
                                 ttDepth >= depth - 3 && ttFlag != TT_UPPER && std::abs(ttScore) < MATE - MAX_PLY;
 
         int best = -INF, legal = 0, nq = 0, nc = 0;
+        bool bestFromRep = false;
         Move bestMove, quiets[64], capsTried[32];
         for (int idx = staged ? -1 : 0;; idx++) {
             Move m;
@@ -2434,6 +2447,7 @@ struct Search {
             }
 
             keys.push_back(c.key);
+            const bool directRep = isRepetition(c);
             tt->prefetch(c.key);
             setChild(ply, m, false);
             mvPiece[ply] = mover; mvTo[ply] = m.to;
@@ -2443,17 +2457,24 @@ struct Search {
             if (legal == 1) {
                 score = -negamax(c, newDepth, -beta, -alpha, ply + 1, true, &m, isPv ? false : !cutNode);
             } else {
-                // Late move reduction for quiet, non-checking moves, then PVS zero-window search.
+                // Late move reduction for quiet and late neutral/losing captures, then PVS zero-window search.
                 int r = 0;
-                if (depth >= 3 && legal > (isPv ? 3 : 2) && !check && quiet && !givesCheck) {
-                    r = lmrTable[std::min(depth, 63)][std::min(legal, 63)];
-                    if (isPv) r--;
-                    if ((g_feat & 1) && !improving) r++;
-                    if (g_feat & 2) r -= std::max(-2, std::min(2, hs / 4096));
-                    if ((g_feat & 512) && cutNode) r++;
-                    if (sameMove(m, killers[ply][0]) || sameMove(m, killers[ply][1]) || (hasCm && sameMove(m, cmv))) r--;
-                    if (hasTT && (ttMove.flags & (F_CAPTURE | F_EP))) r++;
-                    r = std::max(0, std::min(r, newDepth - 1));
+                if (depth >= 3 && legal > (isPv ? 3 : 2) && !check && !givesCheck) {
+                    if (quiet) {
+                        r = lmrTable[std::min(depth, 63)][std::min(legal, 63)];
+                        if (isPv) r--;
+                        if ((g_feat & 1) && !improving) r++;
+                        if (g_feat & 2) r -= std::max(-2, std::min(2, hs / 4096));
+                        if ((g_feat & 512) && cutNode) r++;
+                        if (sameMove(m, killers[ply][0]) || sameMove(m, killers[ply][1]) || (hasCm && sameMove(m, cmv))) r--;
+                        if (hasTT && (ttMove.flags & (F_CAPTURE | F_EP))) r++;
+                        r = std::max(0, std::min(r, newDepth - 1));
+                    } else if (!isPv && !m.promo && depth >= 4 && legal > 4) {
+                        const int victim = (m.flags & F_EP) ? PAWN : b.mb[m.to];
+                        const int ch = (g_feat & 64) ? (int)capHist[mover][m.to][victim] : 0;
+                        if (ch < 2048 && see(b, m) <= 0)
+                            r = std::max(0, std::min(1 + (!improving ? 1 : 0) - ch / 4096, newDepth - 1));
+                    }
                 }
                 score = -negamax(c, newDepth - r, -alpha - 1, -alpha, ply + 1, true, &m, !cutNode);
                 if (score > alpha && r > 0) score = -negamax(c, newDepth, -alpha - 1, -alpha, ply + 1, true, &m, !cutNode);
@@ -2463,7 +2484,7 @@ struct Search {
             if (stopped) return 0;
             if (ply == 0) rootNodes[m.from][m.to] += nodes - nodesBefore;
             if (score > best) {
-                best = score; bestMove = m;
+                best = score; bestMove = m; bestFromRep = directRep;
                 if (ply == 0) { iterBest = m; rootBest = score; }
             }
             if (score > alpha) {
@@ -2508,20 +2529,22 @@ struct Search {
         if (legal == 0) return hasExcl ? alpha : (check ? -MATE + ply : drawScore(b));  // checkmate / stalemate
         if (!hasExcl) {
             int flag = best <= alphaOrig ? TT_UPPER : best >= beta ? TT_LOWER : TT_EXACT;
-            if ((g_feat & 65536) && !check && std::abs(best) < MATE - MAX_PLY &&
-                (bestMove.from == bestMove.to || isQuiet(bestMove)) &&
-                !(flag == TT_LOWER && best <= staticEval) && !(flag == TT_UPPER && best >= staticEval)) {
-                const int resid = std::max(-64, std::min(64, best - staticEval));
-                const int delta = resid * std::min(depth, 12) / 4;
-                auto updCorr = [&](int16_t& e) {
-                    int next = (int)e + delta - (int)e * std::abs(delta) / 1024;
-                    e = (int16_t)std::max(-1024, std::min(1024, next));
-                };
-                updCorr(corrHist[b.stm][pawnIdx(b)]);
-                updCorr(nonPawnCorr[b.stm][WHITE][nonPawnIdx(b, WHITE)]);
-                updCorr(nonPawnCorr[b.stm][BLACK][nonPawnIdx(b, BLACK)]);
+            if (!bestFromRep && b.half < 90) {
+                if ((g_feat & 65536) && !check && std::abs(best) < MATE - MAX_PLY &&
+                    (bestMove.from == bestMove.to || isQuiet(bestMove)) &&
+                    !(flag == TT_LOWER && best <= staticEval) && !(flag == TT_UPPER && best >= staticEval)) {
+                    const int resid = std::max(-64, std::min(64, best - staticEval));
+                    const int delta = resid * std::min(depth, 12) / 4;
+                    auto updCorr = [&](int16_t& e) {
+                        int next = (int)e + delta - (int)e * std::abs(delta) / 1024;
+                        e = (int16_t)std::max(-1024, std::min(1024, next));
+                    };
+                    updCorr(corrHist[b.stm][pawnIdx(b)]);
+                    updCorr(nonPawnCorr[b.stm][WHITE][nonPawnIdx(b, WHITE)]);
+                    updCorr(nonPawnCorr[b.stm][BLACK][nonPawnIdx(b, BLACK)]);
+                }
+                tt->store(b.key, flag == TT_UPPER ? Move() : bestMove, toTT(best, ply), depth, flag);
             }
-            tt->store(b.key, flag == TT_UPPER ? Move() : bestMove, toTT(best, ply), depth, flag);
         }
         return best;
     }
@@ -2535,6 +2558,7 @@ struct Search {
     // Iterative deepening with aspiration windows. Returns best move; (0,0) move if there are no legal moves.
     Move think(const Board& root, int maxDepth, double softMs, double hardMsIn) {
         rootColor = root.stm;
+        rootKeyIdx = std::max(0, (int)keys.size() - 1);
         nodes = 0; stopped = false; hasPv = false; hardMs = hardMsIn; lastScore = 0;
         completedDepth = 0; completedScore = -INF; completedMove = Move();
         if (g_feat & 16) {  // keep what was learned earlier in the game, but age it
@@ -2588,7 +2612,7 @@ struct Search {
 
         double prevMs = 0;
         int prevScore = 0, stability = 0;
-        Move prevBest = best;
+        Move prevBest = best, lastEmittedBest;
         for (int d = 1; d <= maxDepth; d++) {
             if (isHelper) {
                 const int k = (helperId - 1) % 20;
@@ -2597,34 +2621,39 @@ struct Search {
             rootDepth = d;
             std::memset(rootNodes, 0, sizeof rootNodes);
             const U64 nodes0 = nodes;
-            int alpha = -INF, beta = INF, delta = 25, score;
+            int alpha = -INF, beta = INF, delta = 20, score;
             if (d >= 5) { alpha = std::max(-INF, prevScore - delta); beta = std::min(INF, prevScore + delta); }
             while (true) {
                 rootBest = -INF;
                 score = negamax(root, d, alpha, beta, 0);
                 if (stopped) break;
-                if (score <= alpha) { beta = (alpha + beta) / 2; alpha = std::max(-INF, score - delta); }
-                else if (score >= beta) beta = std::min(INF, score + delta);
-                else break;
-                delta += delta / 2;
+                if (score <= alpha) {
+                    if (std::abs(beta) < 2000) beta = (alpha + beta) / 2;
+                    alpha = (delta >= 350) ? -INF : std::max(-INF, score - delta);
+                } else if (score >= beta) {
+                    best = pvMove = iterBest;
+                    hasPv = true;
+                    beta = (delta >= 350) ? INF : std::min(INF, score + delta);
+                } else break;
+                delta += delta / 2 + 12;
             }
             if (stopped) {
                 // A partial iteration is only trustworthy if some root move already beat the window's alpha.
-                if (rootBest > alpha && !sameMove(best, iterBest)) {
-                    best = iterBest;
-                    if (verbose) {
-                        double ms = elapsedMs();
-                        const U64 totalNodes = nodes + g_helperNodes.load(std::memory_order_relaxed);
-                        std::ostringstream os;
-                        os << "info depth " << d << " score ";
-                        if (std::abs(rootBest) >= MATE - MAX_PLY)
-                            os << "mate " << (rootBest > 0 ? (MATE - rootBest + 1) / 2 : -(MATE + rootBest) / 2);
-                        else
-                            os << "cp " << std::max(-20000, std::min(20000, rootBest));
-                        os << " nodes " << totalNodes << " nps " << (U64)(totalNodes * 1000.0 / std::max(ms, 1.0))
-                           << " time " << (long long)ms << " pv " << moveStr(best);
-                        emit(os.str());
-                    }
+                if (rootBest > alpha) best = iterBest;
+                if (verbose && lastEmittedBest.from != lastEmittedBest.to && !sameMove(best, lastEmittedBest)) {
+                    double ms = elapsedMs();
+                    const U64 totalNodes = nodes + g_helperNodes.load(std::memory_order_relaxed);
+                    const int scOut = rootBest > alpha ? rootBest : prevScore;
+                    std::ostringstream os;
+                    os << "info depth " << d << " score ";
+                    if (std::abs(scOut) >= MATE - MAX_PLY)
+                        os << "mate " << (scOut > 0 ? (MATE - scOut + 1) / 2 : -(MATE + scOut) / 2);
+                    else
+                        os << "cp " << std::max(-20000, std::min(20000, scOut));
+                    os << " nodes " << totalNodes << " nps " << (U64)(totalNodes * 1000.0 / std::max(ms, 1.0))
+                       << " time " << (long long)ms << " pv " << moveStr(best);
+                    emit(os.str());
+                    lastEmittedBest = best;
                 }
                 break;
             }
@@ -2650,6 +2679,7 @@ struct Search {
                 os << " nodes " << totalNodes << " nps " << (U64)(totalNodes * 1000.0 / std::max(ms, 1.0))
                    << " time " << (long long)ms << " pv " << pvString(best);
                 emit(os.str());
+                lastEmittedBest = best;
             }
 
             if (std::abs(score) >= MATE - MAX_PLY) break;  // forced mate found
@@ -2734,7 +2764,7 @@ void uciLoop() {
         std::string cmd;
         is >> cmd;
         if (cmd == "uci") {
-            emit("id name BitChess 0.9.2\nid author you\noption name Hash type spin default 32 min 1 max 32768\n"
+            emit("id name BitChess 0.9.3\nid author you\noption name Hash type spin default 32 min 1 max 32768\n"
                  "option name Threads type spin default 1 min 1 max 64\n"
                  "option name Move Overhead type spin default 10 min 0 max 5000\n"
                  "option name Clear Hash type button\n"
@@ -2865,7 +2895,7 @@ void uciLoop() {
                     const double opt = myTime / movesLeft + inc;
                     const double softFactor = (g_feat & 4096) ? 0.70 : 0.58;
                     soft = opt * softFactor;
-                    hard = std::max(1.0, std::min(opt * 2.6, myTime * 0.65));
+                    hard = std::max(1.0, std::min(opt * 2.4, myTime * 0.35));
                 } else {
                     const double opt = myTime / (movestogo > 0 ? movestogo + 1 : 25);
                     if (g_feat & 4096) {
