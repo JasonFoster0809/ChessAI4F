@@ -403,11 +403,10 @@ struct Board {
         U64 checkSq[6] = {};   // destination squares giving direct check per piece type
     };
 
-    PinCheckInfo computePinCheck() const {
+    PinCheckInfo computePinInfo() const {
         const int us = stm, them = us ^ 1;
         PinCheckInfo ci;
         ci.ksq = lsb(pc[us][KING]);
-        ci.oppKsq = lsb(pc[them][KING]);
         ci.checkers = (pawnAtt[us][ci.ksq] & pc[them][PAWN]) |
                       (knightAtt[ci.ksq] & pc[them][KNIGHT]) |
                       (bishopAtt(ci.ksq, all) & (pc[them][BISHOP] | pc[them][QUEEN])) |
@@ -420,6 +419,13 @@ struct Board {
             const U64 b = betweenBB[ci.ksq][s] & all;
             if (b && !(b & (b - 1))) ci.pinned |= b & occ[us];
         }
+        return ci;
+    }
+
+    PinCheckInfo computePinCheck() const {
+        const int us = stm, them = us ^ 1;
+        PinCheckInfo ci = computePinInfo();
+        ci.oppKsq = lsb(pc[them][KING]);
 
         U64 ourSnipers = (bishopAtt(ci.oppKsq, 0) & (pc[us][BISHOP] | pc[us][QUEEN])) |
                          (rookAtt(ci.oppKsq, 0)   & (pc[us][ROOK]   | pc[us][QUEEN]));
@@ -587,7 +593,7 @@ struct Board {
     }
 
     void genLegal(MoveList& out) const {
-        const PinCheckInfo ci = computePinCheck();
+        const PinCheckInfo ci = computePinInfo();
         if (ci.checkers & (ci.checkers - 1)) {  // double check: only king evasions are possible
             const int us = stm, them = us ^ 1;
             U64 targets = kingAtt[ci.ksq] & ~occ[us];
@@ -1865,12 +1871,9 @@ int nnueEvalFull(const Board& b) {
 }
 int evaluate(const Board& b) {
     if (insufficientMaterial(b)) return 0;
+    if (g_useNNUE) return nnueEvalFull(b);
     const int connected = (g_feat & 8192) ? connectedPawnScore(b) : 0;
     const int defense = tacticalDefenseScore(b);
-    if (g_useNNUE)
-        return nnueEvalFull(b) +
-               (b.stm == WHITE ? passedPawnRaceScore(b, g_feat & 2048) : -passedPawnRaceScore(b, g_feat & 2048)) +
-               (b.stm == WHITE ? connected + defense : -connected - defense);
     return evaluateHCE(b) + (b.stm == WHITE ? connected + defense : -connected - defense);
 }
 
@@ -2228,7 +2231,7 @@ struct Search {
         if (b.half < 4) return false;
         const int n = keys.size();
         int hits = 0;
-        for (int i = n - 3; i >= 0 && i >= n - 1 - b.half; i -= 2) {
+        for (int i = n - 5; i >= 0 && i >= n - 1 - b.half; i -= 2) {
             if (keys[i] == b.key) {
                 if (i >= rootKeyIdx) return true;  // 2-fold cycle strictly inside the search tree
                 if (++hits >= 2) return true;      // true 3-fold repetition against pre-root history
@@ -2257,13 +2260,13 @@ struct Search {
             int mover = b.mb[m.from];
             int mvv = ord[victim] * 100 - ord[mover];
             if (g_feat & 64) mvv += capHist[mover][m.to][victim] / 32;
-            // Defer see_ge() until pick-time so captures pruned by beta-cutoff cost zero SEE calls.
-            return 100000 + mvv + (m.promo ? 5000 : 0);
+            // Defer see_ge() until pick-time; 1,000,000 band cleanly separates captures from all quiets.
+            return 1000000 + mvv + (m.promo ? 50000 : 0);
         }
-        if (m.promo) return 90000 + m.promo;
-        if (sameMove(m, killers[ply][0])) return 80000;
-        if (sameMove(m, killers[ply][1])) return 79000;
-        if (cm && sameMove(m, *cm)) return 78000;
+        if (m.promo) return 900000 + m.promo;
+        if (sameMove(m, killers[ply][0])) return 800000;
+        if (sameMove(m, killers[ply][1])) return 790000;
+        if (cm && sameMove(m, *cm)) return 780000;
         const int p = b.mb[m.from];
         int s = hist[b.stm][m.from][m.to];
         if (c1) s += c1[p][m.to];
@@ -2332,7 +2335,7 @@ struct Search {
             if (best >= beta) return best;
             if (best > alpha) alpha = best;
         }
-        const Board::PinCheckInfo ci = b.computePinCheck();
+        const Board::PinCheckInfo ci = b.computePinInfo();
         const bool ttPseudo = hasTT && (check || !isQuiet(ttMove)) && isPseudoLegal(b, ttMove);
         MoveList ml;
         int sc[256];
@@ -2361,7 +2364,7 @@ struct Search {
                 m = ml.m[i];
             }
             if (!check) {
-                if (i >= 0 && sc[i] < 90000) break;  // only non-captures/non-promos remain
+                if (i >= 0 && sc[i] < 900000) break;  // only non-captures/non-promos remain
                 if (isQuiet(m)) continue;
                 const int victim = (m.flags & F_EP) ? PAWN : b.mb[m.to];
                 const int mover = b.mb[m.from];
@@ -2533,7 +2536,7 @@ struct Search {
             for (int i = 0; i < pml.n; i++) {
                 pickBest(pml, psc, i);
                 const Move pm = pml.m[i];
-                if (psc[i] < 90000) break;
+                if (psc[i] < 900000) break;
                 if (isQuiet(pm)) continue;
                 if (!b.isLegal(pm, ci)) continue;
                 if (!see_ge(b, pm, seeNeed)) continue;
@@ -2612,11 +2615,11 @@ struct Search {
                 pickBest(ml, sc, idx);
                 m = ml.m[idx];
                 // Lazy SEE check: defer losing captures below all quiets without paying upfront SEE for pruned moves.
-                if (sc[idx] >= 100000 && sc[idx] < 1000000 && !m.promo) {
+                if ((m.flags & (F_CAPTURE | F_EP)) && sc[idx] >= 950000 && sc[idx] < 1500000 && !m.promo) {
                     const int vic = (m.flags & F_EP) ? PAWN : b.mb[m.to];
                     const int mov = b.mb[m.from];
                     if (SEE_VAL[vic] < SEE_VAL[mov] && !see_ge(b, m, 0)) {
-                        sc[idx] -= 200000;
+                        sc[idx] -= 2000000;
                         idx--;
                         continue;
                     }
@@ -2709,7 +2712,7 @@ struct Search {
                 if (score > alpha && r > 0) score = -negamax(c, newDepth, -alpha - 1, -alpha, ply + 1, true, &m, !cutNode);
                 if (score > alpha && score < beta) score = -negamax(c, newDepth, -beta, -alpha, ply + 1, true, &m, false);
             }
-            const bool directRep = (score == drawScore(b)) && isRepetition(c);
+            const bool directRep = (!stopped && score == drawScore(b)) && isRepetition(c);
             keys.pop_back();
             if (stopped) return 0;
             if (ply == 0) rootNodes[m.from][m.to] += nodes - nodesBefore;
