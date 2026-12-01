@@ -2869,17 +2869,18 @@ struct Search {
             if ((g_feat & 1024) && softMs < 1e17 && d >= 6) {
                 // Spend less when the best move is stable and dominates the root, more under uncertainty
                 // (best move flips, falling evaluation, or large score swings).
-                static const double stab[5] = {1.42, 1.20, 1.00, 0.88, 0.76};
+                static const double stab[5] = {1.45, 1.22, 1.02, 0.92, 0.84};
                 const U64 tot = nodes - nodes0;
                 const double frac = tot ? (double)rootNodes[best.from][best.to] / (double)tot : 0.5;
-                double scale = stab[std::min(stability, 4)] * std::max(0.50, std::min(1.55, 1.55 - frac));
-                if (scoreDrop > 15) scale *= 1.0 + std::min(scoreDrop, 80) / 100.0;
-                else if (scoreSwing > 30) scale *= 1.0 + std::min(scoreSwing - 20, 50) / 160.0;
-                if (stability >= 4 && frac > 0.85 && scoreSwing <= 8) scale *= 0.85;
+                double scale = std::max(0.68, stab[std::min(stability, 4)] * std::max(0.68, std::min(1.55, 1.55 - frac)));
+                if (scoreDrop > 15) scale *= 1.0 + std::min(scoreDrop, 80) / 90.0;
+                else if (scoreSwing > 30) scale *= 1.0 + std::min(scoreSwing - 20, 50) / 150.0;
+                const bool queensOnBoard = (root.pc[WHITE][QUEEN] | root.pc[BLACK][QUEEN]) != 0;
+                if (!queensOnBoard && stability >= 4 && frac > 0.88 && scoreSwing <= 8) scale *= 0.88;
                 soft = softMs * scale;
             }
-            // Next depth usually costs ~2.5x the last one: skip it if it would not finish in time.
-            if (ms >= soft || ms + 2.5 * iterMs > std::min(hardMs, soft * 2.5)) break;
+            // Next depth usually costs ~2x+ the last one: skip it if it would exceed hard limit.
+            if (ms >= soft || ms + 2.0 * iterMs > std::min(hardMs, soft * 2.5)) break;
         }
         return best;
     }
@@ -3072,9 +3073,9 @@ void uciLoop() {
                     const double movesLeft = movestogo > 0 ? movestogo + 1.0 :
                         (pieces >= 24 ? 30.0 : pieces >= 14 ? 24.0 : 20.0);
                     const double opt = myTime / movesLeft + inc;
-                    const double softFactor = (g_feat & 4096) ? 0.70 : 0.58;
+                    const double softFactor = (g_feat & 4096) ? 0.85 : 0.65;
                     soft = opt * softFactor;
-                    hard = std::max(1.0, std::min(opt * 2.4, myTime * 0.35));
+                    hard = std::max(1.0, std::min(opt * 2.8, myTime * 0.40));
                 } else {
                     const double opt = myTime / (movestogo > 0 ? movestogo + 1 : 25);
                     if (g_feat & 4096) {
