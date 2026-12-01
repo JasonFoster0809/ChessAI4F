@@ -56,6 +56,7 @@ void emit(const std::string& s) {
 // ---------- Attack tables ----------
 U64 knightAtt[64], kingAtt[64], pawnAtt[2][64];
 U64 fileMask[8], adjFileMask[8], passedMask[2][64], shieldMask[2][64];
+U64 lineBB[64][64], betweenBB[64][64];
 int castleMask[64];
 int lmrTable[64][64];
 U64 zPiece[2][6][64], zCastle[16], zEp[8], zSide;
@@ -189,6 +190,19 @@ void initTables() {
     }
     initMagics(true);
     initMagics(false);
+    for (int s1 = 0; s1 < 64; s1++) {
+        for (int s2 = 0; s2 < 64; s2++) {
+            lineBB[s1][s2] = betweenBB[s1][s2] = 0;
+            if (s1 == s2) continue;
+            if (rookAtt(s1, 0) & bit(s2)) {
+                lineBB[s1][s2] = (rookAtt(s1, 0) & rookAtt(s2, 0)) | bit(s1) | bit(s2);
+                betweenBB[s1][s2] = rookAtt(s1, bit(s2)) & rookAtt(s2, bit(s1));
+            } else if (bishopAtt(s1, 0) & bit(s2)) {
+                lineBB[s1][s2] = (bishopAtt(s1, 0) & bishopAtt(s2, 0)) | bit(s1) | bit(s2);
+                betweenBB[s1][s2] = bishopAtt(s1, bit(s2)) & bishopAtt(s2, bit(s1));
+            }
+        }
+    }
     for (int c = 0; c < 2; c++) for (int p = 0; p < 6; p++) for (int q = 0; q < 64; q++) zPiece[c][p][q] = rnd();
     for (auto& k : zCastle) k = rnd();
     for (auto& k : zEp) k = rnd();
@@ -365,18 +379,118 @@ struct Board {
                (rookAtt(sq, o) & (pc[WHITE][ROOK] | pc[BLACK][ROOK] | pc[WHITE][QUEEN] | pc[BLACK][QUEEN]));
     }
 
-    // Is `sq` attacked by any piece of color `by`?
-    bool attacked(int sq, int by) const {
+    bool attackedOcc(int sq, int by, U64 occ) const {
         if (pawnAtt[by ^ 1][sq] & pc[by][PAWN]) return true;
         if (knightAtt[sq] & pc[by][KNIGHT]) return true;
         if (kingAtt[sq] & pc[by][KING]) return true;
-        if (bishopAtt(sq, all) & (pc[by][BISHOP] | pc[by][QUEEN])) return true;
-        if (rookAtt(sq, all) & (pc[by][ROOK] | pc[by][QUEEN])) return true;
+        if (bishopAtt(sq, occ) & (pc[by][BISHOP] | pc[by][QUEEN])) return true;
+        if (rookAtt(sq, occ) & (pc[by][ROOK] | pc[by][QUEEN])) return true;
         return false;
     }
 
+    // Is `sq` attacked by any piece of color `by`?
+    bool attacked(int sq, int by) const { return attackedOcc(sq, by, all); }
+
     bool inCheck(int c) const {
         return attacked(lsb(pc[c][KING]), c ^ 1);
+    }
+
+    struct PinCheckInfo {
+        int ksq = 0, oppKsq = 0;
+        U64 checkers = 0;
+        U64 pinned = 0;        // own pieces pinned to own king
+        U64 dcCandidates = 0;  // own pieces blocking a slider ray to opponent king
+        U64 checkSq[6] = {};   // destination squares giving direct check per piece type
+    };
+
+    PinCheckInfo computePinCheck() const {
+        const int us = stm, them = us ^ 1;
+        PinCheckInfo ci;
+        ci.ksq = lsb(pc[us][KING]);
+        ci.oppKsq = lsb(pc[them][KING]);
+        ci.checkers = (pawnAtt[us][ci.ksq] & pc[them][PAWN]) |
+                      (knightAtt[ci.ksq] & pc[them][KNIGHT]) |
+                      (bishopAtt(ci.ksq, all) & (pc[them][BISHOP] | pc[them][QUEEN])) |
+                      (rookAtt(ci.ksq, all)   & (pc[them][ROOK]   | pc[them][QUEEN]));
+
+        U64 snipers = ((bishopAtt(ci.ksq, 0) & (pc[them][BISHOP] | pc[them][QUEEN])) |
+                       (rookAtt(ci.ksq, 0)   & (pc[them][ROOK]   | pc[them][QUEEN]))) & ~ci.checkers;
+        while (snipers) {
+            const int s = popLsb(snipers);
+            const U64 b = betweenBB[ci.ksq][s] & all;
+            if (b && !(b & (b - 1))) ci.pinned |= b & occ[us];
+        }
+
+        U64 ourSnipers = (bishopAtt(ci.oppKsq, 0) & (pc[us][BISHOP] | pc[us][QUEEN])) |
+                         (rookAtt(ci.oppKsq, 0)   & (pc[us][ROOK]   | pc[us][QUEEN]));
+        while (ourSnipers) {
+            const int s = popLsb(ourSnipers);
+            const U64 b = betweenBB[ci.oppKsq][s] & all;
+            if (b && !(b & (b - 1))) ci.dcCandidates |= b & occ[us];
+        }
+
+        ci.checkSq[PAWN]   = pawnAtt[them][ci.oppKsq];
+        ci.checkSq[KNIGHT] = knightAtt[ci.oppKsq];
+        ci.checkSq[BISHOP] = bishopAtt(ci.oppKsq, all);
+        ci.checkSq[ROOK]   = rookAtt(ci.oppKsq, all);
+        ci.checkSq[QUEEN]  = ci.checkSq[BISHOP] | ci.checkSq[ROOK];
+        ci.checkSq[KING]   = 0;
+        return ci;
+    }
+
+    bool isLegal(const Move& m, const PinCheckInfo& ci) const {
+        const int us = stm, them = us ^ 1;
+        if (m.flags & F_EP) {
+            const int capSq = us == WHITE ? m.to - 8 : m.to + 8;
+            const U64 occAfter = (all ^ bit(m.from) ^ bit(capSq)) | bit(m.to);
+            return !(pawnAtt[us][ci.ksq] & pc[them][PAWN] & ~bit(capSq)) &&
+                   !(knightAtt[ci.ksq] & pc[them][KNIGHT]) &&
+                   !(bishopAtt(ci.ksq, occAfter) & (pc[them][BISHOP] | pc[them][QUEEN])) &&
+                   !(rookAtt(ci.ksq, occAfter)   & (pc[them][ROOK]   | pc[them][QUEEN]));
+        }
+        const int p = mb[m.from];
+        if (p == KING) {
+            if (m.flags & F_CASTLE) return true;
+            return !attackedOcc(m.to, them, all ^ bit(ci.ksq));
+        }
+        if (ci.checkers) {
+            if (ci.checkers & (ci.checkers - 1)) return false;
+            if (ci.pinned & bit(m.from)) return false;
+            const int checkerSq = lsb(ci.checkers);
+            return ((betweenBB[ci.ksq][checkerSq] | ci.checkers) & bit(m.to)) != 0;
+        }
+        return !(ci.pinned & bit(m.from)) || ((lineBB[ci.ksq][m.from] & bit(m.to)) != 0);
+    }
+
+    bool givesCheck(const Move& m, const PinCheckInfo& ci) const {
+        const int us = stm;
+        const int p = mb[m.from];
+        if (!m.promo && !(m.flags & (F_EP | F_CASTLE))) {
+            if (ci.checkSq[p] & bit(m.to)) return true;
+            if ((ci.dcCandidates & bit(m.from)) && !(lineBB[ci.oppKsq][m.from] & bit(m.to))) return true;
+            return false;
+        }
+        if (m.flags & F_CASTLE) {
+            const int rFrom = m.to > m.from ? m.to + 1 : m.to - 2;
+            const int rTo   = m.to > m.from ? m.to - 1 : m.to + 1;
+            const U64 occAfter = (all ^ bit(m.from) ^ bit(rFrom)) | bit(m.to) | bit(rTo);
+            return (rookAtt(rTo, occAfter) & bit(ci.oppKsq)) != 0;
+        }
+        if (m.flags & F_EP) {
+            if (ci.checkSq[PAWN] & bit(m.to)) return true;
+            const int capSq = us == WHITE ? m.to - 8 : m.to + 8;
+            const U64 occAfter = (all ^ bit(m.from) ^ bit(capSq)) | bit(m.to);
+            return ((bishopAtt(ci.oppKsq, occAfter) & (pc[us][BISHOP] | pc[us][QUEEN])) |
+                    (rookAtt(ci.oppKsq, occAfter)   & (pc[us][ROOK]   | pc[us][QUEEN]))) != 0;
+        }
+        const U64 occAfter = (all ^ bit(m.from)) | bit(m.to);
+        const U64 promoAtt = m.promo == KNIGHT ? knightAtt[m.to]
+                           : m.promo == BISHOP ? bishopAtt(m.to, occAfter)
+                           : m.promo == ROOK   ? rookAtt(m.to, occAfter)
+                                               : (bishopAtt(m.to, occAfter) | rookAtt(m.to, occAfter));
+        if (promoAtt & bit(ci.oppKsq)) return true;
+        if ((ci.dcCandidates & bit(m.from)) && !(lineBB[ci.oppKsq][m.from] & bit(m.to))) return true;
+        return false;
     }
 
     void make(const Move& m) {
@@ -473,13 +587,22 @@ struct Board {
     }
 
     void genLegal(MoveList& out) const {
+        const PinCheckInfo ci = computePinCheck();
+        if (ci.checkers & (ci.checkers - 1)) {  // double check: only king evasions are possible
+            const int us = stm, them = us ^ 1;
+            U64 targets = kingAtt[ci.ksq] & ~occ[us];
+            const U64 occKingless = all ^ bit(ci.ksq);
+            while (targets) {
+                const int t = popLsb(targets);
+                if (!attackedOcc(t, them, occKingless))
+                    out.add(ci.ksq, t, (occ[them] & bit(t)) ? F_CAPTURE : 0);
+            }
+            return;
+        }
         MoveList ps;
         genPseudo(ps);
-        for (int i = 0; i < ps.n; i++) {
-            Board c = *this;
-            c.make(ps.m[i]);
-            if (!c.inCheck(stm)) out.m[out.n++] = ps.m[i];
-        }
+        for (int i = 0; i < ps.n; i++)
+            if (isLegal(ps.m[i], ci)) out.m[out.n++] = ps.m[i];
     }
 };
 
@@ -1878,7 +2001,8 @@ struct Search {
     int completedDepth = 0, completedScore = -INF;
     Move completedMove;
     U64 rootNodes[64][64];           // nodes spent below each root move in the current iteration
-    int rootDepth = 0, rootKeyIdx = 0;
+    U64 prevRootNodes[64][64] = {};  // subtree effort from previous completed root depth (policy/effort prior)
+    int rootDepth = 0, rootKeyIdx = 0, minNmpPly = 0;
     Move pv[MAX_PLY + 2][MAX_PLY + 2];
     int pvLen[MAX_PLY + 2];
     Move iterBest, pvMove;
@@ -2098,6 +2222,8 @@ struct Search {
             if (enemyPawnAtt & bit(m.to)) s -= 8000;
             else if (enemyPawnAtt & bit(m.from)) s += 4000;
         }
+        if (ply == 0 && rootDepth >= 3)
+            s += (int)std::min<U64>(prevRootNodes[m.from][m.to] / 256, 40000);
         return s;
     }
 
@@ -2117,7 +2243,8 @@ struct Search {
         ast[ply].bd = &b;
         if ((nodes++ & 2047) == 0) checkTime();
         if (stopped) return 0;
-        bool check = b.inCheck(b.stm);
+        const Board::PinCheckInfo ci = b.computePinCheck();
+        const bool check = ci.checkers != 0;
         if (ply > 0) {
             if (isRepetition(b)) return drawScore(b);
             if (b.half >= 100) {
@@ -2169,10 +2296,10 @@ struct Search {
                 int victim = (m.flags & F_EP) ? PAWN : b.mb[m.to];
                 if (!m.promo && best + PIECE_VAL[victim] + 200 <= alpha) continue;  // delta pruning
             }
+            if (!b.isLegal(m, ci)) continue;
+            legal++;
             Board c = b;
             c.make(m);
-            if (c.inCheck(b.stm)) continue;
-            legal++;
             if (g_feat & 8) tt->prefetch(c.key);
             setChild(ply, m, false);
             keys.push_back(c.key);
@@ -2210,7 +2337,8 @@ struct Search {
         const bool hasExcl = excluded.from != excluded.to;
         if (ply == 0) dblExt[0] = 0;
         else if (!hasExcl) dblExt[ply] = dblExt[ply - 1];
-        bool check = b.inCheck(b.stm);
+        const Board::PinCheckInfo ci = b.computePinCheck();
+        const bool check = ci.checkers != 0;
         if (ply > 0) {
             if (isRepetition(b)) return drawScore(b);
             if (b.half >= 100) {
@@ -2295,8 +2423,8 @@ struct Search {
             }
             // Reverse futility: static eval is far above beta at shallow depth -> assume fail-high.
             if (depth <= 5 && pruneEval - 110 * depth + (improving ? 60 : 0) >= beta) return pruneEval;
-            // Null move: give the opponent a free move; if we still beat beta, prune.
-            if (canNull && !hasExcl && depth >= 3 && pruneEval >= beta && b.hasNonPawnMaterial(b.stm)) {
+            // Null move: give the opponent a free move; if we still beat beta, prune (with Zugzwang verification).
+            if (canNull && !hasExcl && ply >= minNmpPly && depth >= 3 && pruneEval >= beta && b.hasNonPawnMaterial(b.stm)) {
                 int R = 2 + depth / 4 + std::min(2, (pruneEval - beta) / 200);
                 Board c = b;
                 c.makeNull();
@@ -2306,7 +2434,17 @@ struct Search {
                 int score = -negamax(c, depth - 1 - R, -beta, -beta + 1, ply + 1, false, nullptr, !cutNode);
                 keys.pop_back();
                 if (stopped) return 0;
-                if (score >= beta) return score >= MATE - MAX_PLY ? beta : score;
+                if (score >= beta) {
+                    const int nmpScore = score >= MATE - MAX_PLY ? beta : score;
+                    const int nonPawns = popcount(b.occ[b.stm] & ~b.pc[b.stm][PAWN] & ~b.pc[b.stm][KING]);
+                    if (minNmpPly > 0 || (depth < 12 && (depth < 8 || nonPawns >= 2))) return nmpScore;
+                    // Verification search on the real board to guard against endgame Zugzwang.
+                    minNmpPly = ply + 3 * std::max(0, depth - 1 - R) / 4;
+                    const int v = negamax(b, std::max(1, depth - 1 - R), beta - 1, beta, ply, false, prev, false);
+                    minNmpPly = 0;
+                    if (stopped) return 0;
+                    if (v >= beta) return nmpScore;
+                }
             }
         }
 
@@ -2324,10 +2462,10 @@ struct Search {
                 const Move pm = pml.m[i];
                 if (psc[i] < 0) break;  // only losing captures remain
                 if (isQuiet(pm)) continue;
+                if (!b.isLegal(pm, ci)) continue;
                 if (see(b, pm) < seeNeed) continue;
                 Board pc = b;
                 pc.make(pm);
-                if (pc.inCheck(b.stm)) continue;
                 keys.push_back(pc.key);
                 tt->prefetch(pc.key);
                 setChild(ply, pm, false);
@@ -2364,6 +2502,7 @@ struct Search {
         const bool ttPseudo = hasTT && isPseudoLegal(b, ttMove);
         const bool staged = ttPseudo && ply > 0 && !(hasExcl && sameMove(ttMove, excluded));
 
+        const U64 enemyPawnAtt = pawnAttacksBB(b.stm ^ 1, b.pc[b.stm ^ 1][PAWN]);
         MoveList ml;
         int sc[256];
         bool generated = false;
@@ -2379,7 +2518,6 @@ struct Search {
                 firstIdx = 1;
             }
             const Move* orderTT = (ttPseudo && !staged) ? &ttMove : nullptr;
-            const U64 enemyPawnAtt = pawnAttacksBB(b.stm ^ 1, b.pc[b.stm ^ 1][PAWN]);
             for (int k = firstIdx; k < ml.n; k++)
                 sc[k] = scoreMove(b, ml.m[k], ply, orderTT, hasCm ? &cmv : nullptr, c1, c2, c4, enemyPawnAtt);
         };
@@ -2407,13 +2545,11 @@ struct Search {
                 }))
                 continue;
             if (hasExcl && sameMove(m, excluded)) continue;
-            Board c = b;
-            c.make(m);
-            if (c.inCheck(b.stm)) continue;  // illegal
+            if (!b.isLegal(m, ci)) continue;  // strict pin/check legality BEFORE copying Board
             legal++;
             const bool quiet = isQuiet(m);
             const bool capture = m.flags & (F_CAPTURE | F_EP);
-            const bool givesCheck = c.inCheck(c.stm);
+            const bool givesCheck = b.givesCheck(m, ci);
             const int mover = b.mb[m.from];
             int hs = 0;  // history score of a quiet move
             if (quiet) {
@@ -2423,7 +2559,7 @@ struct Search {
                 if (c4) hs += c4[mover][m.to] / 2;
             }
 
-            // Shallow-depth pruning (never before the first legal move, never in PV/check/mate-score nodes).
+            // Shallow-depth pruning (runs BEFORE Board copy-make!).
             if (!isPv && !check && legal > 1 && best > -(MATE - MAX_PLY)) {
                 if (quiet && !givesCheck) {
                     if (depth <= 3 && legal >= ((g_feat & 1) ? (improving ? 5 : 3) : 4) + depth * depth) continue;  // late move pruning
@@ -2448,6 +2584,14 @@ struct Search {
                 else if (ttScore >= beta) ext = -1;
             }
 
+            Board c = b;
+            c.make(m);
+#ifdef MOVEGEN_CHECK
+            if (c.inCheck(b.stm) || c.inCheck(c.stm) != givesCheck) {
+                std::cerr << "MOVEGEN/CHECK MISMATCH on move " << moveStr(m) << "\n";
+                std::abort();
+            }
+#endif
             keys.push_back(c.key);
             const bool directRep = isRepetition(c);
             tt->prefetch(c.key);
@@ -2469,6 +2613,7 @@ struct Search {
                         if (g_feat & 2) r -= std::max(-2, std::min(2, hs / 4096));
                         if ((g_feat & 512) && cutNode) r++;
                         if (sameMove(m, killers[ply][0]) || sameMove(m, killers[ply][1]) || (hasCm && sameMove(m, cmv))) r--;
+                        if (mover != PAWN && mover != KING && (enemyPawnAtt & bit(m.from)) && !(enemyPawnAtt & bit(m.to))) r--;
                         if (hasTT && (ttMove.flags & (F_CAPTURE | F_EP))) r++;
                         r = std::max(0, std::min(r, newDepth - 1));
                     } else if (!isPv && !m.promo && depth >= 4 && legal > 4) {
@@ -2561,6 +2706,8 @@ struct Search {
     Move think(const Board& root, int maxDepth, double softMs, double hardMsIn) {
         rootColor = root.stm;
         rootKeyIdx = std::max(0, (int)keys.size() - 1);
+        minNmpPly = 0;
+        std::memset(prevRootNodes, 0, sizeof prevRootNodes);
         nodes = 0; stopped = false; hasPv = false; hardMs = hardMsIn; lastScore = 0;
         completedDepth = 0; completedScore = -INF; completedMove = Move();
         if (g_feat & 16) {  // keep what was learned earlier in the game, but age it
@@ -2592,6 +2739,7 @@ struct Search {
             legalMoves = filtered;
         }
         if (legalMoves.n == 0) return Move();
+        bool autoRestrictedDraw = false;
         if (!isHelper && !rootMovesRestricted && root.half < 100 && !isRepetition(root)) {
             Move tbMove;
             unsigned wdl = TB_DRAW;
@@ -2601,9 +2749,37 @@ struct Search {
                     wdl == TB_BLESSED_LOSS ? "blessed loss" :
                     wdl == TB_LOSS ? "loss" : "draw";
                 emit(std::string("info string Syzygy root hit: ") + outcome);
-                return tbMove;
+                if (wdl != TB_DRAW || root.half >= 80) return tbMove;
+                // In a tablebase draw, filter root moves to guaranteed non-losing tablebase moves and search normally
+                // so the engine keeps material/pressure instead of throwing pieces away into an instant 0.00 draw.
+                std::vector<Move> safeDraws;
+                MoveList safeList;
+                for (int i = 0; i < legalMoves.n; i++) {
+                    Board c = root;
+                    c.make(legalMoves.m[i]);
+                    if (insufficientMaterial(c)) {
+                        // Only accept instant insufficient-material liquidation if no other safe move exists
+                        continue;
+                    }
+                    if (c.castling == 0 && syzygyInRange(c)) {
+                        const unsigned cwdl = probeSyzygyWdl(c);
+                        if (cwdl != TB_RESULT_FAILED && cwdl <= TB_DRAW) {
+                            safeDraws.push_back(legalMoves.m[i]);
+                            safeList.m[safeList.n++] = legalMoves.m[i];
+                        }
+                    }
+                }
+                if (safeDraws.empty()) return tbMove;
+                rootMoves = safeDraws;
+                rootMovesRestricted = true;
+                autoRestrictedDraw = true;
+                legalMoves = safeList;
             }
         }
+        struct RestoreRestrict {
+            Search* s; bool active;
+            ~RestoreRestrict() { if (active) { s->rootMovesRestricted = false; s->rootMoves.clear(); } }
+        } restoreRestrict{this, autoRestrictedDraw};
         Move best = legalMoves.m[0];  // fallback if we run out of time at depth 1
         iterBest = best;
         if (!isHelper && legalMoves.n == 1 && softMs < 1e17) return best;  // forced move: don't burn clock
@@ -2661,6 +2837,7 @@ struct Search {
             }
             best = pvMove = iterBest;
             hasPv = true;
+            std::memcpy(prevRootNodes, rootNodes, sizeof rootNodes);
             completedDepth = d; completedMove = best; completedScore = score;
             const int scoreDrop = d >= 2 ? (prevScore - score) : 0;
             const int scoreSwing = d >= 2 ? std::abs(score - prevScore) : 0;
