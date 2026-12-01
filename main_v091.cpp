@@ -208,7 +208,7 @@ void initTables() {
     for (auto& k : zEp) k = rnd();
     zSide = rnd();
     for (int d = 1; d < 64; d++)
-        for (int m = 1; m < 64; m++) lmrTable[d][m] = (int)(0.75 + std::log((double)d) * std::log((double)m) / 2.25);
+        for (int m = 1; m < 64; m++) lmrTable[d][m] = (int)((0.75 + std::log((double)d) * std::log((double)m) / 2.25) * 1024.0);
     castleMask[0] &= ~WQ;  castleMask[4] &= ~(WK | WQ);  castleMask[7] &= ~WK;
     castleMask[56] &= ~BQ; castleMask[60] &= ~(BK | BQ); castleMask[63] &= ~BK;
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
@@ -801,6 +801,44 @@ int see(const Board& b, const Move& m) {
     }
     while (--d) gain[d - 1] = -std::max(-gain[d - 1], gain[d]);
     return gain[0];
+}
+
+// Fast early-exit SEE: returns true iff static exchange outcome >= threshold.
+bool see_ge(const Board& b, const Move& m, int threshold) {
+    const int to = m.to, from = m.from;
+    const int victim = (m.flags & F_EP) ? PAWN : b.mb[to];
+    int swap = (victim == NO_PIECE ? 0 : SEE_VAL[victim]) - threshold;
+    if (m.promo) swap += SEE_VAL[m.promo] - SEE_VAL[PAWN];
+    if (swap < 0) return false;
+    int attPiece = m.promo ? m.promo : b.mb[from];
+    swap = SEE_VAL[attPiece] - swap;
+    if (swap <= 0) return true;
+
+    U64 o = b.all ^ bit(from);
+    if (m.flags & F_EP) o ^= bit(b.stm == WHITE ? to - 8 : to + 8);
+    const U64 diag = b.pc[WHITE][BISHOP] | b.pc[BLACK][BISHOP] | b.pc[WHITE][QUEEN] | b.pc[BLACK][QUEEN];
+    const U64 orth = b.pc[WHITE][ROOK] | b.pc[BLACK][ROOK] | b.pc[WHITE][QUEEN] | b.pc[BLACK][QUEEN];
+    U64 att = b.attackersTo(to, o) & o;
+    int side = b.stm ^ 1;
+    int res = 1;
+    while (true) {
+        U64 sideAtt = att & b.occ[side];
+        if (!sideAtt) break;
+        res ^= 1;
+        int p = PAWN;
+        while (!(sideAtt & b.pc[side][p])) p++;
+        if (p == KING && (att & b.occ[side ^ 1])) { res ^= 1; break; }
+        swap = SEE_VAL[p] - swap;
+        if (swap < res) break;
+        U64 sq = sideAtt & b.pc[side][p];
+        sq &= -sq;
+        o ^= sq;
+        if (p == PAWN || p == BISHOP || p == QUEEN) att |= bishopAtt(to, o) & diag;
+        if (p == ROOK || p == QUEEN) att |= rookAtt(to, o) & orth;
+        att &= o;
+        side ^= 1;
+    }
+    return res != 0;
 }
 
 // ---------- Perft ----------
@@ -1985,7 +2023,23 @@ struct Search {
     int helperId = 0;
     std::chrono::steady_clock::time_point t0;
     double hardMs = 1e18;
-    std::vector<U64> keys;  // position keys: game history + current search path
+    struct KeyStack {
+        U64 data[1024];
+        int n = 0;
+        void clear() { n = 0; }
+        int size() const { return n; }
+        void push_back(U64 k) { if (n < 1024) data[n++] = k; }
+        void pop_back() { if (n > 0) n--; }
+        U64 operator[](int i) const { return data[i]; }
+        KeyStack& operator=(std::initializer_list<U64> il) {
+            n = 0;
+            for (U64 k : il) push_back(k);
+            return *this;
+        }
+        KeyStack& operator=(const KeyStack& o) = default;
+        KeyStack& operator=(const std::vector<U64>& v) { n = 0; for (U64 k : v) push_back(k); return *this; }
+    };
+    KeyStack keys;  // position keys: game history + current search path
     TT ownTT;
     TT* tt = &ownTT;        // helpers point this at the main search's table
     Move killers[MAX_PLY + 2][2];
@@ -2161,10 +2215,7 @@ struct Search {
 #endif
             nnueScore = nnueOut(ast[ply].acc.v[b.stm], ast[ply].acc.v[b.stm ^ 1]);
         }
-        const int passerScore = passedPawnRaceScore(b, g_feat & 2048);
-        const int connected = (g_feat & 8192) ? connectedPawnScore(b) : 0;
-        const int defense = tacticalDefenseScore(b);
-        int sc = nnueScore + (b.stm == WHITE ? passerScore + connected + defense : -passerScore - connected - defense);
+        int sc = nnueScore;
         if (b.half > 30) sc = sc * (110 - std::min(b.half, 100)) / 80;
         return sc;
     }
@@ -2174,7 +2225,8 @@ struct Search {
     }
 
     bool isRepetition(const Board& b) const {
-        const int n = (int)keys.size();
+        if (b.half < 4) return false;
+        const int n = keys.size();
         int hits = 0;
         for (int i = n - 3; i >= 0 && i >= n - 1 - b.half; i -= 2) {
             if (keys[i] == b.key) {
@@ -2205,9 +2257,8 @@ struct Search {
             int mover = b.mb[m.from];
             int mvv = ord[victim] * 100 - ord[mover];
             if (g_feat & 64) mvv += capHist[mover][m.to][victim] / 32;
-            // Winning/equal captures first; captures that lose material by SEE sort below all quiets.
-            bool good = m.promo || SEE_VAL[victim] >= SEE_VAL[mover] || see(b, m) >= 0;
-            return good ? 100000 + mvv + (m.promo ? 5000 : 0) : -100000 + mvv;
+            // Defer see_ge() until pick-time so captures pruned by beta-cutoff cost zero SEE calls.
+            return 100000 + mvv + (m.promo ? 5000 : 0);
         }
         if (m.promo) return 90000 + m.promo;
         if (sameMove(m, killers[ply][0])) return 80000;
@@ -2243,8 +2294,7 @@ struct Search {
         ast[ply].bd = &b;
         if ((nodes++ & 2047) == 0) checkTime();
         if (stopped) return 0;
-        const Board::PinCheckInfo ci = b.computePinCheck();
-        const bool check = ci.checkers != 0;
+        const bool check = b.inCheck(b.stm);
         if (ply > 0) {
             if (isRepetition(b)) return drawScore(b);
             if (b.half >= 100) {
@@ -2269,7 +2319,7 @@ struct Search {
             if (tt->probe(b.key, te)) {
                 ttMove = te.move;
                 hasTT = ttMove.from != ttMove.to;
-                if (!isPv) {
+                if (!isPv && b.half < 90) {
                     int s = fromTT(te.score, ply);
                     int fl = te.gf & 3;
                     if (fl == TT_EXACT || (fl == TT_LOWER && s >= beta) || (fl == TT_UPPER && s <= alpha)) return s;
@@ -2282,18 +2332,40 @@ struct Search {
             if (best >= beta) return best;
             if (best > alpha) alpha = best;
         }
+        const Board::PinCheckInfo ci = b.computePinCheck();
+        const bool ttPseudo = hasTT && (check || !isQuiet(ttMove)) && isPseudoLegal(b, ttMove);
         MoveList ml;
-        b.genPseudo(ml, !check);
         int sc[256];
-        for (int i = 0; i < ml.n; i++) sc[i] = scoreMove(b, ml.m[i], ply, hasTT ? &ttMove : nullptr);
+        bool generated = false;
+        int firstIdx = 0;
+        auto generateQS = [&]() {
+            generated = true;
+            b.genPseudo(ml, !check);
+            if (ttPseudo) {
+                for (int k = 0; k < ml.n; k++)
+                    if (sameMove(ml.m[k], ttMove)) { std::swap(ml.m[0], ml.m[k]); break; }
+                firstIdx = 1;
+            }
+            for (int k = firstIdx; k < ml.n; k++) sc[k] = scoreMove(b, ml.m[k], ply);
+        };
         int legal = 0;
-        for (int i = 0; i < ml.n; i++) {
-            pickBest(ml, sc, i);
-            const Move& m = ml.m[i];
+        for (int i = ttPseudo ? -1 : 0;; i++) {
+            Move m;
+            if (i < 0) {
+                m = ttMove;
+            } else {
+                if (!generated) generateQS();
+                if (i < firstIdx) i = firstIdx;
+                if (i >= ml.n) break;
+                pickBest(ml, sc, i);
+                m = ml.m[i];
+            }
             if (!check) {
-                if (sc[i] < 0) break;  // only losing captures remain
+                if (i >= 0 && sc[i] < 90000) break;  // only non-captures/non-promos remain
                 if (isQuiet(m)) continue;
-                int victim = (m.flags & F_EP) ? PAWN : b.mb[m.to];
+                const int victim = (m.flags & F_EP) ? PAWN : b.mb[m.to];
+                const int mover = b.mb[m.from];
+                if (!m.promo && SEE_VAL[victim] < SEE_VAL[mover] && !see_ge(b, m, 0)) continue;
                 if (!m.promo && best + PIECE_VAL[victim] + 200 <= alpha) continue;  // delta pruning
             }
             if (!b.isLegal(m, ci)) continue;
@@ -2337,8 +2409,7 @@ struct Search {
         const bool hasExcl = excluded.from != excluded.to;
         if (ply == 0) dblExt[0] = 0;
         else if (!hasExcl) dblExt[ply] = dblExt[ply - 1];
-        const Board::PinCheckInfo ci = b.computePinCheck();
-        const bool check = ci.checkers != 0;
+        const bool check = b.inCheck(b.stm);
         if (ply > 0) {
             if (isRepetition(b)) return drawScore(b);
             if (b.half >= 100) {
@@ -2402,8 +2473,8 @@ struct Search {
         if ((g_feat & 65536) && !check) {
             const int corr = (2 * (int)corrHist[b.stm][pawnIdx(b)] +
                               (int)nonPawnCorr[b.stm][WHITE][nonPawnIdx(b, WHITE)] +
-                              (int)nonPawnCorr[b.stm][BLACK][nonPawnIdx(b, BLACK)]) / 32;
-            staticEval += std::max(-80, std::min(80, corr));
+                              (int)nonPawnCorr[b.stm][BLACK][nonPawnIdx(b, BLACK)]) / 24;
+            staticEval += std::max(-160, std::min(160, corr));
         }
         evalStack[ply] = staticEval;
         int pruneEval = staticEval;
@@ -2448,6 +2519,8 @@ struct Search {
             }
         }
 
+        const Board::PinCheckInfo ci = b.computePinCheck();
+
         // ProbCut: a capture that still beats beta + margin in a reduced search will very likely beat beta at full depth.
         if ((g_feat & 262144) && !hasExcl && !check && !isPv && noMate && depth >= 5 &&
             !(ttHit && ttDepth >= depth - 3 && ttScore < beta + 200)) {
@@ -2460,10 +2533,10 @@ struct Search {
             for (int i = 0; i < pml.n; i++) {
                 pickBest(pml, psc, i);
                 const Move pm = pml.m[i];
-                if (psc[i] < 0) break;  // only losing captures remain
+                if (psc[i] < 90000) break;
                 if (isQuiet(pm)) continue;
                 if (!b.isLegal(pm, ci)) continue;
-                if (see(b, pm) < seeNeed) continue;
+                if (!see_ge(b, pm, seeNeed)) continue;
                 Board pc = b;
                 pc.make(pm);
                 keys.push_back(pc.key);
@@ -2538,6 +2611,16 @@ struct Search {
                 if (idx >= ml.n) break;
                 pickBest(ml, sc, idx);
                 m = ml.m[idx];
+                // Lazy SEE check: defer losing captures below all quiets without paying upfront SEE for pruned moves.
+                if (sc[idx] >= 100000 && sc[idx] < 1000000 && !m.promo) {
+                    const int vic = (m.flags & F_EP) ? PAWN : b.mb[m.to];
+                    const int mov = b.mb[m.from];
+                    if (SEE_VAL[vic] < SEE_VAL[mov] && !see_ge(b, m, 0)) {
+                        sc[idx] -= 200000;
+                        idx--;
+                        continue;
+                    }
+                }
             }
             if (ply == 0 && rootMovesRestricted &&
                 std::none_of(rootMoves.begin(), rootMoves.end(), [&](const Move& allowed) {
@@ -2565,8 +2648,8 @@ struct Search {
                     if (depth <= 3 && legal >= ((g_feat & 1) ? (improving ? 5 : 3) : 4) + depth * depth) continue;  // late move pruning
                     if (depth <= 3 && pruneEval + 90 + 90 * depth <= alpha) continue;   // futility
                     if ((g_feat & 128) && depth <= 4 && hs < -1800 * depth) continue;     // history pruning
-                    if (depth <= 3 && b.attacked(m.to, b.stm ^ 1) && see(b, m) < -30 * depth * depth) continue;  // quiet SEE pruning
-                } else if (!quiet && !givesCheck && !m.promo && depth <= 4 && see(b, m) < -80 * depth) {
+                    if (depth <= 3 && !see_ge(b, m, -30 * depth * depth)) continue;  // quiet SEE pruning
+                } else if (!quiet && !givesCheck && !m.promo && depth <= 4 && !see_ge(b, m, -80 * depth)) {
                     continue;                                                              // capture SEE pruning
                 }
             }
@@ -2593,7 +2676,6 @@ struct Search {
             }
 #endif
             keys.push_back(c.key);
-            const bool directRep = isRepetition(c);
             tt->prefetch(c.key);
             setChild(ply, m, false);
             mvPiece[ply] = mover; mvTo[ply] = m.to;
@@ -2603,23 +2685,23 @@ struct Search {
             if (legal == 1) {
                 score = -negamax(c, newDepth, -beta, -alpha, ply + 1, true, &m, isPv ? false : !cutNode);
             } else {
-                // Late move reduction for quiet and late neutral/losing captures, then PVS zero-window search.
+                // High-resolution (1024-scaled) LMR for quiet and late losing captures, then PVS zero-window search.
                 int r = 0;
                 if (depth >= 3 && legal > (isPv ? 3 : 2) && !check && !givesCheck) {
                     if (quiet) {
-                        r = lmrTable[std::min(depth, 63)][std::min(legal, 63)];
-                        if (isPv) r--;
-                        if ((g_feat & 1) && !improving) r++;
-                        if (g_feat & 2) r -= std::max(-2, std::min(2, hs / 4096));
-                        if ((g_feat & 512) && cutNode) r++;
-                        if (sameMove(m, killers[ply][0]) || sameMove(m, killers[ply][1]) || (hasCm && sameMove(m, cmv))) r--;
-                        if (mover != PAWN && mover != KING && (enemyPawnAtt & bit(m.from)) && !(enemyPawnAtt & bit(m.to))) r--;
-                        if (hasTT && (ttMove.flags & (F_CAPTURE | F_EP))) r++;
-                        r = std::max(0, std::min(r, newDepth - 1));
+                        int r1024 = lmrTable[std::min(depth, 63)][std::min(legal, 63)];
+                        if (isPv) r1024 -= 1024;
+                        if ((g_feat & 1) && !improving) r1024 += 1024;
+                        if (g_feat & 2) r1024 -= std::max(-2048, std::min(2048, hs / 4));
+                        if ((g_feat & 512) && cutNode) r1024 += 1024;
+                        if (sameMove(m, killers[ply][0]) || sameMove(m, killers[ply][1]) || (hasCm && sameMove(m, cmv))) r1024 -= 1024;
+                        if (mover != PAWN && mover != KING && (enemyPawnAtt & bit(m.from)) && !(enemyPawnAtt & bit(m.to))) r1024 -= 1024;
+                        if (hasTT && (ttMove.flags & (F_CAPTURE | F_EP))) r1024 += 1024;
+                        r = std::max(0, std::min((r1024 + 512) >> 10, newDepth - 1));
                     } else if (!isPv && !m.promo && depth >= 4 && legal > 4) {
                         const int victim = (m.flags & F_EP) ? PAWN : b.mb[m.to];
                         const int ch = (g_feat & 64) ? (int)capHist[mover][m.to][victim] : 0;
-                        if (ch < 2048 && see(b, m) <= 0)
+                        if (ch < 2048 && !see_ge(b, m, 1))
                             r = std::max(0, std::min(1 + (!improving ? 1 : 0) - ch / 4096, newDepth - 1));
                     }
                 }
@@ -2627,6 +2709,7 @@ struct Search {
                 if (score > alpha && r > 0) score = -negamax(c, newDepth, -alpha - 1, -alpha, ply + 1, true, &m, !cutNode);
                 if (score > alpha && score < beta) score = -negamax(c, newDepth, -beta, -alpha, ply + 1, true, &m, false);
             }
+            const bool directRep = (score == drawScore(b)) && isRepetition(c);
             keys.pop_back();
             if (stopped) return 0;
             if (ply == 0) rootNodes[m.from][m.to] += nodes - nodesBefore;
@@ -2683,8 +2766,8 @@ struct Search {
                     const int resid = std::max(-64, std::min(64, best - staticEval));
                     const int delta = resid * std::min(depth, 12) / 4;
                     auto updCorr = [&](int16_t& e) {
-                        int next = (int)e + delta - (int)e * std::abs(delta) / 1024;
-                        e = (int16_t)std::max(-1024, std::min(1024, next));
+                        int next = (int)e + delta - (int)e * std::abs(delta) / 2048;
+                        e = (int16_t)std::max(-2048, std::min(2048, next));
                     };
                     updCorr(corrHist[b.stm][pawnIdx(b)]);
                     updCorr(nonPawnCorr[b.stm][WHITE][nonPawnIdx(b, WHITE)]);
