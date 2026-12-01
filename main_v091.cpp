@@ -3157,17 +3157,17 @@ void uciLoop() {
                     // Budget for the increment as recurring time, while keeping a larger reserve in low-material endings.
                     const int pieces = popcount(board.all);
                     const double movesLeft = movestogo > 0 ? movestogo + 1.0 :
-                        (pieces >= 24 ? 30.0 : pieces >= 14 ? 24.0 : 20.0);
+                        (pieces >= 24 ? 26.0 : pieces >= 14 ? 21.0 : 17.0);
                     const double opt = myTime / movesLeft + inc;
-                    const double softFactor = (g_feat & 4096) ? 0.85 : 0.65;
+                    const double softFactor = (g_feat & 4096) ? 0.90 : 0.70;
                     soft = opt * softFactor;
-                    hard = std::max(1.0, std::min(opt * 2.8, myTime * 0.40));
+                    hard = std::max(1.0, std::min(opt * 3.0, myTime * 0.42));
                 } else {
-                    const double opt = myTime / (movestogo > 0 ? movestogo + 1 : 25);
+                    const double opt = myTime / (movestogo > 0 ? movestogo + 1 : 23);
                     if (g_feat & 4096) {
-                        double scale = myTime < 8000 ? 0.25 : myTime < 20000 ? 0.35 : myTime < 60000 ? 0.45 : 0.60;
+                        double scale = myTime < 6000 ? 0.30 : myTime < 15000 ? 0.48 : myTime < 45000 ? 0.70 : 0.90;
                         soft = opt * scale;
-                        hard = std::max(5.0, std::min(opt * 2.5, myTime * 0.30));
+                        hard = std::max(5.0, std::min(opt * 2.8, myTime * 0.35));
                     } else {
                         soft = opt * 0.4;
                         hard = std::max(5.0, std::min(opt * 2.5, myTime * 0.4));
