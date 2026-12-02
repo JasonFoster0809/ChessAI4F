@@ -24,7 +24,7 @@ all: $(EXE)
 tbprobe.o: third_party/fathom/tbprobe.c
 	$(CC) $(CFLAGS) -Ithird_party/fathom -c $< -o $@
 
-$(EXE): main_v091.cpp tbprobe.o models/nnue_full_h512.bin
+$(EXE): main_v091.cpp tbprobe.o models/nnue_v3_h768.bin
 	$(CXX) $(CXXFLAGS) $(NNUE_DEFINES) -Ithird_party/fathom -o $@ main_v091.cpp tbprobe.o $(LDFLAGS)
 
 clean:
