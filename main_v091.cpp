@@ -3643,9 +3643,10 @@ void uciLoop() {
                         healthyClock ? (pieces >= 24 ? 20.0 : pieces >= 14 ? 16.0 : 13.0)
                                      : (pieces >= 24 ? 26.0 : pieces >= 14 ? 21.0 : 17.0);
                     const double opt = myTime / movesLeft + inc;
-                    const double softFactor = (g_feat & 4096) ? (healthyClock ? 1.05 : 0.85) : 0.75;
+                    const double softFactor = (g_feat & 4096) ? (myTime < 8000.0 ? 0.55 : healthyClock ? 1.05 : 0.72) : 0.75;
                     soft = opt * softFactor;
-                    hard = std::max(1.0, std::min(opt * 3.2, myTime * 0.45));
+                    const double hardFrac = (myTime < 5000.0) ? 0.22 : !healthyClock ? 0.30 : 0.45;
+                    hard = std::max(1.0, std::min(opt * (healthyClock ? 3.2 : 2.2), myTime * hardFrac));
                 } else {
                     const double movesLeftNoInc = (myTime <= 70000) ? 32.0 : 20.0;
                     const double opt = myTime / (movestogo > 0 ? movestogo + 1 : movesLeftNoInc);
