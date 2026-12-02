@@ -3636,16 +3636,18 @@ void uciLoop() {
                 soft = hard = std::max(1.0, movetime - 10);
             } else if (myTime >= 0) {
                 if (inc > 0) {
-                    // Budget for the increment as recurring time, while keeping a larger reserve in low-material endings.
+                    // Spend more time in Blitz/Rapid/Classical when clock is healthy, while keeping a reserve when low.
                     const int pieces = popcount(board.all);
+                    const bool healthyClock = (myTime > 15000.0);
                     const double movesLeft = movestogo > 0 ? movestogo + 1.0 :
-                        (pieces >= 24 ? 26.0 : pieces >= 14 ? 21.0 : 17.0);
+                        healthyClock ? (pieces >= 24 ? 20.0 : pieces >= 14 ? 16.0 : 13.0)
+                                     : (pieces >= 24 ? 26.0 : pieces >= 14 ? 21.0 : 17.0);
                     const double opt = myTime / movesLeft + inc;
-                    const double softFactor = (g_feat & 4096) ? 0.90 : 0.70;
+                    const double softFactor = (g_feat & 4096) ? (healthyClock ? 1.05 : 0.85) : 0.75;
                     soft = opt * softFactor;
-                    hard = std::max(1.0, std::min(opt * 3.0, myTime * 0.42));
+                    hard = std::max(1.0, std::min(opt * 3.2, myTime * 0.45));
                 } else {
-                    const double movesLeftNoInc = (myTime <= 70000) ? 32.0 : 25.0;
+                    const double movesLeftNoInc = (myTime <= 70000) ? 32.0 : 20.0;
                     const double opt = myTime / (movestogo > 0 ? movestogo + 1 : movesLeftNoInc);
                     if (g_feat & 4096) {
                         double scale = myTime < 3000 ? 0.22 : myTime < 8000 ? 0.34 : myTime < 20000 ? 0.52 : myTime < 45000 ? 0.72 : 0.88;
