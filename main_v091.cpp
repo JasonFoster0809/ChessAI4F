@@ -247,7 +247,7 @@ std::string moveStr(const Move& m) {
 }
 
 // ---------- NNUE weights (loader + evaluation further below) ----------
-constexpr int NN_MAXH = 512;  // maximum hidden size (each per-ply accumulator holds 2 x NN_MAXH int16 values)
+constexpr int NN_MAXH = 1024; // maximum hidden size (supports H=512, H=768, H=1024 LCNNUE01 networks)
 constexpr int NN_QA = 255;    // fixed by the file format: the loader rejects anything else, so loops can use the constant
 
 // 64-byte aligned storage for the weights so that every row of w1 starts on a cache line when h is a multiple of 32.
@@ -290,6 +290,15 @@ struct NNUE768 {
 };
 NNUE768 g_nnue768;
 bool g_useNNUE768 = false;
+struct HKP64NNUE {
+    int h = 256, l1 = 32, l2 = 32, qa = 1024, qb1 = 1024, qb2 = 1024, qo = 1024, scale = 240;
+    AlignedVec<int16_t> ftW, ftB, l1W, l2W;
+    std::vector<int32_t> l1B, l2B, outW;
+    int32_t outB = 0;
+};
+HKP64NNUE g_hkp64;
+bool g_useHKP64 = false;
+int g_hkpMatAnchor = 100;
 bool g_useNNUE = false;
 uint32_t g_nnGen = 1;  // bumped whenever the net changes or is toggled: invalidates accumulators already built
 std::string g_nnueInfo = "NNUE not loaded (using handcrafted eval)";
@@ -1286,11 +1295,72 @@ bool loadNNUE768(const std::string& path) {
     g_nnue768 = std::move(n);
     g_nnue = NNUE();
     g_bucketedNNUE = BucketedNNUE();
+    g_hkp64 = HKP64NNUE();
     g_useBucketedNNUE = false;
     g_useNNUE768 = true;
+    g_useHKP64 = false;
     g_useNNUE = true;
     g_nnGen++;
     g_nnueInfo = "NNUE loaded: " + path + " (hidden 512, NNUE768 layers 32/32)";
+    g_nnueError.clear();
+    return true;
+}
+
+bool loadHKP64NNUE(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) { g_nnueError = "cannot open file"; return false; }
+    char magic[8];
+    int32_t hdr[9];
+    f.read(magic, sizeof magic);
+    for (int32_t& v : hdr)
+        if (!readLE32(f, v)) { g_nnueError = "truncated HKP64_4L header"; return false; }
+    if (!f || std::memcmp(magic, "HKP64_4L", 8) != 0) {
+        g_nnueError = "bad HKP64_4L magic";
+        return false;
+    }
+    if (hdr[0] != 1 || hdr[1] != 256 || hdr[2] != 32 || hdr[3] != 32 ||
+        hdr[4] != 1024 || hdr[5] != 1024 || hdr[6] != 1024 || hdr[7] != 1024 || hdr[8] < 50 || hdr[8] > 1000) {
+        g_nnueError = "unsupported HKP64_4L dimensions or quantisation constants";
+        return false;
+    }
+    const std::streamoff expected = 8 + 9 * 4 +
+        2LL * (40960LL * 256 + 256 + 32 * 512 + 32 * 32) +
+        4LL * (32 + 32 + 32 + 1);
+    f.seekg(0, std::ios::end);
+    if (f.tellg() != expected) { g_nnueError = "unexpected HKP64_4L file size"; return false; }
+    f.seekg(8 + 9 * 4, std::ios::beg);
+
+    HKP64NNUE n;
+    n.h = hdr[1]; n.l1 = hdr[2]; n.l2 = hdr[3];
+    n.qa = hdr[4]; n.qb1 = hdr[5]; n.qb2 = hdr[6]; n.qo = hdr[7]; n.scale = hdr[8];
+    auto readLE32Vec = [&](std::vector<int32_t>& vec, size_t cnt) {
+        vec.resize(cnt);
+        for (size_t i = 0; i < cnt; i++)
+            if (!readLE32(f, vec[i])) return false;
+        return true;
+    };
+    if (!readLE16Vector(f, n.ftW, 40960ULL * 256) ||
+        !readLE16Vector(f, n.ftB, 256) ||
+        !readLE16Vector(f, n.l1W, 32 * 512) ||
+        !readLE32Vec(n.l1B, 32) ||
+        !readLE16Vector(f, n.l2W, 32 * 32) ||
+        !readLE32Vec(n.l2B, 32) ||
+        !readLE32Vec(n.outW, 32) ||
+        !readLE32(f, n.outB) ||
+        f.peek() != std::char_traits<char>::eof()) {
+        g_nnueError = "truncated or malformed HKP64_4L weights";
+        return false;
+    }
+    g_hkp64 = std::move(n);
+    g_nnue = NNUE();
+    g_bucketedNNUE = BucketedNNUE();
+    g_nnue768 = NNUE768();
+    g_useBucketedNNUE = false;
+    g_useNNUE768 = false;
+    g_useHKP64 = true;
+    g_useNNUE = true;
+    g_nnGen++;
+    g_nnueInfo = "NNUE loaded: " + path + " (HalfKP64 4L 256x2->32->32->1, scale " + std::to_string(g_hkp64.scale) + ")";
     g_nnueError.clear();
     return true;
 }
@@ -1361,8 +1431,10 @@ bool loadBucketedNNUEStream(std::istream& f, std::streamoff fileSize, const std:
 
     g_bucketedNNUE = std::move(n);
     g_nnue = NNUE();
+    g_hkp64 = HKP64NNUE();
     g_useBucketedNNUE = true;
     g_useNNUE768 = false;
+    g_useHKP64 = false;
     g_useNNUE = true;
     g_nnGen++;
     g_nnueInfo = "NNUE loaded: " + label + " (king buckets 8, hidden " + std::to_string(h) + ")";
@@ -1397,7 +1469,7 @@ __asm__(
     ".balign 16\n"
     ".global " BIT_ASM_SYM(g_embedded_nnue_start) "\n"
     BIT_ASM_SYM(g_embedded_nnue_start) ":\n"
-    ".incbin \"models/nnue_full_h512.bin\"\n"
+    ".incbin \"models/nnue_v3_h768.bin\"\n"
     ".global " BIT_ASM_SYM(g_embedded_nnue_end) "\n"
     BIT_ASM_SYM(g_embedded_nnue_end) ":\n"
     ".text\n"
@@ -1417,7 +1489,7 @@ bool loadEmbeddedNNUE() {
     MemBuf mb(begin, end);
     std::istream is(&mb);
     return loadBucketedNNUEStream(is, static_cast<std::streamoff>(end - begin),
-                                  "embedded (models/nnue_full_h512.bin)");
+                                  "embedded (models/nnue_v3_h768.bin)");
 }
 #endif
 
@@ -1433,6 +1505,8 @@ bool loadNNUE(const std::string& path) {
                 return loadBucketedNNUE(path);
             if (std::memcmp(magic, "NNUE768\0", sizeof magic) == 0)
                 return loadNNUE768(path);
+            if (std::memcmp(magic, "HKP64_4L", sizeof magic) == 0)
+                return loadHKP64NNUE(path);
         }
     }
     auto fail = [&](const char* why) { g_nnueError = why; return false; };
@@ -1472,8 +1546,10 @@ bool loadNNUE(const std::string& path) {
     }
     g_nnue = std::move(n);
     g_bucketedNNUE = BucketedNNUE();
+    g_hkp64 = HKP64NNUE();
     g_useBucketedNNUE = false;
     g_useNNUE768 = false;
+    g_useHKP64 = false;
     g_useNNUE = true;
     g_nnGen++;
     g_nnueInfo = "NNUE loaded: " + path + " (hidden " + std::to_string(g_nnue.h) + ", " +
@@ -1540,11 +1616,11 @@ inline int32_t bucketedDotAVX2(const int16_t* __restrict us, const int16_t* __re
     __m256i sum0 = zero, sum1 = zero;
     for (int i = 0; i < h; i += 16) {
         __m256i u = _mm256_min_epi16(_mm256_max_epi16(_mm256_load_si256((const __m256i*)(us + i)), zero), qa);
-        __m256i wu = _mm256_load_si256((const __m256i*)(wUs + i));
+        __m256i wu = _mm256_loadu_si256((const __m256i*)(wUs + i));
         sum0 = _mm256_add_epi32(sum0, _mm256_madd_epi16(_mm256_mullo_epi16(u, wu), u));
 
         __m256i t = _mm256_min_epi16(_mm256_max_epi16(_mm256_load_si256((const __m256i*)(them + i)), zero), qa);
-        __m256i wt = _mm256_load_si256((const __m256i*)(wThem + i));
+        __m256i wt = _mm256_loadu_si256((const __m256i*)(wThem + i));
         sum1 = _mm256_add_epi32(sum1, _mm256_madd_epi16(_mm256_mullo_epi16(t, wt), t));
     }
     __m256i sum = _mm256_add_epi32(sum0, sum1);
@@ -1561,11 +1637,11 @@ inline int32_t bucketedDotSSE2(const int16_t* __restrict us, const int16_t* __re
     __m128i sum0 = zero, sum1 = zero;
     for (int i = 0; i < h; i += 8) {
         __m128i u = _mm_min_epi16(_mm_max_epi16(_mm_load_si128((const __m128i*)(us + i)), zero), qa);
-        __m128i wu = _mm_load_si128((const __m128i*)(wUs + i));
+        __m128i wu = _mm_loadu_si128((const __m128i*)(wUs + i));
         sum0 = _mm_add_epi32(sum0, _mm_madd_epi16(_mm_mullo_epi16(u, wu), u));
 
         __m128i t = _mm_min_epi16(_mm_max_epi16(_mm_load_si128((const __m128i*)(them + i)), zero), qa);
-        __m128i wt = _mm_load_si128((const __m128i*)(wThem + i));
+        __m128i wt = _mm_loadu_si128((const __m128i*)(wThem + i));
         sum1 = _mm_add_epi32(sum1, _mm_madd_epi16(_mm_mullo_epi16(t, wt), t));
     }
     __m128i s128 = _mm_add_epi32(sum0, sum1);
@@ -1581,8 +1657,8 @@ inline void accFusedAVX2_11(const int16_t* __restrict src, int16_t* __restrict d
                             const int16_t* __restrict a0, const int16_t* __restrict s0, int h) {
     for (int i = 0; i < h; i += 16) {
         __m256i v = _mm256_load_si256((const __m256i*)(src + i));
-        v = _mm256_add_epi16(v, _mm256_load_si256((const __m256i*)(a0 + i)));
-        v = _mm256_sub_epi16(v, _mm256_load_si256((const __m256i*)(s0 + i)));
+        v = _mm256_add_epi16(v, _mm256_loadu_si256((const __m256i*)(a0 + i)));
+        v = _mm256_sub_epi16(v, _mm256_loadu_si256((const __m256i*)(s0 + i)));
         _mm256_store_si256((__m256i*)(dst + i), v);
     }
 }
@@ -1594,9 +1670,9 @@ inline void accFusedAVX2_12(const int16_t* __restrict src, int16_t* __restrict d
                             const int16_t* __restrict a0, const int16_t* __restrict s0, const int16_t* __restrict s1, int h) {
     for (int i = 0; i < h; i += 16) {
         __m256i v = _mm256_load_si256((const __m256i*)(src + i));
-        v = _mm256_add_epi16(v, _mm256_load_si256((const __m256i*)(a0 + i)));
-        v = _mm256_sub_epi16(v, _mm256_load_si256((const __m256i*)(s0 + i)));
-        v = _mm256_sub_epi16(v, _mm256_load_si256((const __m256i*)(s1 + i)));
+        v = _mm256_add_epi16(v, _mm256_loadu_si256((const __m256i*)(a0 + i)));
+        v = _mm256_sub_epi16(v, _mm256_loadu_si256((const __m256i*)(s0 + i)));
+        v = _mm256_sub_epi16(v, _mm256_loadu_si256((const __m256i*)(s1 + i)));
         _mm256_store_si256((__m256i*)(dst + i), v);
     }
 }
@@ -1609,10 +1685,10 @@ inline void accFusedAVX2_22(const int16_t* __restrict src, int16_t* __restrict d
                             const int16_t* __restrict s0, const int16_t* __restrict s1, int h) {
     for (int i = 0; i < h; i += 16) {
         __m256i v = _mm256_load_si256((const __m256i*)(src + i));
-        v = _mm256_add_epi16(v, _mm256_load_si256((const __m256i*)(a0 + i)));
-        v = _mm256_add_epi16(v, _mm256_load_si256((const __m256i*)(a1 + i)));
-        v = _mm256_sub_epi16(v, _mm256_load_si256((const __m256i*)(s0 + i)));
-        v = _mm256_sub_epi16(v, _mm256_load_si256((const __m256i*)(s1 + i)));
+        v = _mm256_add_epi16(v, _mm256_loadu_si256((const __m256i*)(a0 + i)));
+        v = _mm256_add_epi16(v, _mm256_loadu_si256((const __m256i*)(a1 + i)));
+        v = _mm256_sub_epi16(v, _mm256_loadu_si256((const __m256i*)(s0 + i)));
+        v = _mm256_sub_epi16(v, _mm256_loadu_si256((const __m256i*)(s1 + i)));
         _mm256_store_si256((__m256i*)(dst + i), v);
     }
 }
@@ -1622,7 +1698,7 @@ __attribute__((target("avx2")))
 #endif
 inline void accAddRowAVX2(int16_t* __restrict dst, const int16_t* __restrict row, int h) {
     for (int i = 0; i < h; i += 16)
-        _mm256_store_si256((__m256i*)(dst + i), _mm256_add_epi16(_mm256_load_si256((const __m256i*)(dst + i)), _mm256_load_si256((const __m256i*)(row + i))));
+        _mm256_store_si256((__m256i*)(dst + i), _mm256_add_epi16(_mm256_load_si256((const __m256i*)(dst + i)), _mm256_loadu_si256((const __m256i*)(row + i))));
 }
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -1630,7 +1706,91 @@ __attribute__((target("avx2")))
 #endif
 inline void accSubRowAVX2(int16_t* __restrict dst, const int16_t* __restrict row, int h) {
     for (int i = 0; i < h; i += 16)
-        _mm256_store_si256((__m256i*)(dst + i), _mm256_sub_epi16(_mm256_load_si256((const __m256i*)(dst + i)), _mm256_load_si256((const __m256i*)(row + i))));
+        _mm256_store_si256((__m256i*)(dst + i), _mm256_sub_epi16(_mm256_load_si256((const __m256i*)(dst + i)), _mm256_loadu_si256((const __m256i*)(row + i))));
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avx2")))
+#endif
+inline void accSubCopyAVX2(const int16_t* __restrict src, int16_t* __restrict dst, const int16_t* __restrict s0, int h) {
+    for (int i = 0; i < h; i += 16)
+        _mm256_store_si256((__m256i*)(dst + i), _mm256_sub_epi16(_mm256_load_si256((const __m256i*)(src + i)), _mm256_loadu_si256((const __m256i*)(s0 + i))));
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avx2")))
+#endif
+inline int hkp64OutAVX2(const int16_t* __restrict us, const int16_t* __restrict them) {
+    const HKP64NNUE& n = g_hkp64;
+    alignas(64) int16_t x[512];
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i vqa = _mm256_set1_epi16((int16_t)n.qa);
+    for (int i = 0; i < 256; i += 16) {
+        __m256i vu = _mm256_min_epi16(_mm256_max_epi16(_mm256_load_si256((const __m256i*)(us + i)), zero), vqa);
+        __m256i vt = _mm256_min_epi16(_mm256_max_epi16(_mm256_load_si256((const __m256i*)(them + i)), zero), vqa);
+        _mm256_store_si256((__m256i*)(x + i), vu);
+        _mm256_store_si256((__m256i*)(x + 256 + i), vt);
+    }
+    alignas(64) int16_t h1[32];
+    const __m128i half1024 = _mm_set1_epi32(512);
+    const __m128i z128 = _mm_setzero_si128();
+    const __m128i qa128 = _mm_set1_epi32(n.qa);
+    for (int r = 0; r < 32; r += 4) {
+        const int16_t* w0 = n.l1W.data() + (size_t)(r + 0) * 512;
+        const int16_t* w1 = n.l1W.data() + (size_t)(r + 1) * 512;
+        const int16_t* w2 = n.l1W.data() + (size_t)(r + 2) * 512;
+        const int16_t* w3 = n.l1W.data() + (size_t)(r + 3) * 512;
+        __m256i s0 = zero, s1 = zero, s2 = zero, s3 = zero;
+        for (int i = 0; i < 512; i += 16) {
+            __m256i vx = _mm256_load_si256((const __m256i*)(x + i));
+            s0 = _mm256_add_epi32(s0, _mm256_madd_epi16(vx, _mm256_loadu_si256((const __m256i*)(w0 + i))));
+            s1 = _mm256_add_epi32(s1, _mm256_madd_epi16(vx, _mm256_loadu_si256((const __m256i*)(w1 + i))));
+            s2 = _mm256_add_epi32(s2, _mm256_madd_epi16(vx, _mm256_loadu_si256((const __m256i*)(w2 + i))));
+            s3 = _mm256_add_epi32(s3, _mm256_madd_epi16(vx, _mm256_loadu_si256((const __m256i*)(w3 + i))));
+        }
+        __m256i t01 = _mm256_hadd_epi32(s0, s1);
+        __m256i t23 = _mm256_hadd_epi32(s2, s3);
+        __m256i t0123 = _mm256_hadd_epi32(t01, t23);
+        __m128i sums = _mm_add_epi32(_mm256_castsi256_si128(t0123), _mm256_extracti128_si256(t0123, 1));
+        sums = _mm_add_epi32(sums, _mm_loadu_si128((const __m128i*)(n.l1B.data() + r)));
+        sums = _mm_srai_epi32(_mm_add_epi32(sums, half1024), 10);
+        sums = _mm_min_epi32(_mm_max_epi32(sums, z128), qa128);
+        alignas(16) int32_t tmp[4];
+        _mm_store_si128((__m128i*)tmp, sums);
+        h1[r + 0] = (int16_t)tmp[0];
+        h1[r + 1] = (int16_t)tmp[1];
+        h1[r + 2] = (int16_t)tmp[2];
+        h1[r + 3] = (int16_t)tmp[3];
+    }
+    const __m256i vh1_0 = _mm256_load_si256((const __m256i*)(h1 + 0));
+    const __m256i vh1_1 = _mm256_load_si256((const __m256i*)(h1 + 16));
+    int64_t outSum = n.outB;
+    for (int r = 0; r < 32; r += 4) {
+        const int16_t* u0 = n.l2W.data() + (size_t)(r + 0) * 32;
+        const int16_t* u1 = n.l2W.data() + (size_t)(r + 1) * 32;
+        const int16_t* u2 = n.l2W.data() + (size_t)(r + 2) * 32;
+        const int16_t* u3 = n.l2W.data() + (size_t)(r + 3) * 32;
+        __m256i s0 = _mm256_add_epi32(_mm256_madd_epi16(vh1_0, _mm256_loadu_si256((const __m256i*)(u0 + 0))),
+                                      _mm256_madd_epi16(vh1_1, _mm256_loadu_si256((const __m256i*)(u0 + 16))));
+        __m256i s1 = _mm256_add_epi32(_mm256_madd_epi16(vh1_0, _mm256_loadu_si256((const __m256i*)(u1 + 0))),
+                                      _mm256_madd_epi16(vh1_1, _mm256_loadu_si256((const __m256i*)(u1 + 16))));
+        __m256i s2 = _mm256_add_epi32(_mm256_madd_epi16(vh1_0, _mm256_loadu_si256((const __m256i*)(u2 + 0))),
+                                      _mm256_madd_epi16(vh1_1, _mm256_loadu_si256((const __m256i*)(u2 + 16))));
+        __m256i s3 = _mm256_add_epi32(_mm256_madd_epi16(vh1_0, _mm256_loadu_si256((const __m256i*)(u3 + 0))),
+                                      _mm256_madd_epi16(vh1_1, _mm256_loadu_si256((const __m256i*)(u3 + 16))));
+        __m256i t01 = _mm256_hadd_epi32(s0, s1);
+        __m256i t23 = _mm256_hadd_epi32(s2, s3);
+        __m256i t0123 = _mm256_hadd_epi32(t01, t23);
+        __m128i sums = _mm_add_epi32(_mm256_castsi256_si128(t0123), _mm256_extracti128_si256(t0123, 1));
+        sums = _mm_add_epi32(sums, _mm_loadu_si128((const __m128i*)(n.l2B.data() + r)));
+        sums = _mm_srai_epi32(_mm_add_epi32(sums, half1024), 10);
+        sums = _mm_min_epi32(_mm_max_epi32(sums, z128), qa128);
+        alignas(16) int32_t tmp[4];
+        _mm_store_si128((__m128i*)tmp, sums);
+        outSum += (int64_t)n.outW[r + 0] * tmp[0] + (int64_t)n.outW[r + 1] * tmp[1] +
+                  (int64_t)n.outW[r + 2] * tmp[2] + (int64_t)n.outW[r + 3] * tmp[3];
+    }
+    return (int)(outSum * n.scale / ((int64_t)n.qa * n.qo));
 }
 #endif
 
@@ -1861,8 +2021,108 @@ void bucketedCopyAndApplyPersp(const int16_t* __restrict s, int16_t* __restrict 
     else accFused<2, 2>(s, d, ar, sr, h);
 }
 
+inline int hkpKingSq(const Board& b, int persp) {
+    const int ksq = lsb(b.pc[persp][KING]);
+    return persp == WHITE ? ksq : (ksq ^ 56);
+}
+inline size_t hkp64Idx(int ksqO, int color, int piece, int sq, int persp) {
+    const int sqO = persp == WHITE ? sq : (sq ^ 56);
+    const int rel = (color != persp) ? 1 : 0;
+    return (size_t)ksqO * 640 + (size_t)(rel * 5 + piece) * 64 + (size_t)sqO;
+}
+inline int hkp64Out(const int16_t* __restrict us, const int16_t* __restrict them) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (g_hasAVX2) return hkp64OutAVX2(us, them);
+#endif
+    const HKP64NNUE& n = g_hkp64;
+    int32_t x[512];
+    for (int i = 0; i < 256; i++) {
+        x[i] = std::min(n.qa, std::max(0, (int32_t)us[i]));
+        x[256 + i] = std::min(n.qa, std::max(0, (int32_t)them[i]));
+    }
+    int32_t h1[32];
+    for (int r = 0; r < 32; r++) {
+        const int16_t* w = n.l1W.data() + (size_t)r * 512;
+        int32_t s = n.l1B[r];
+        for (int i = 0; i < 512; i++) s += x[i] * (int32_t)w[i];
+        s = (s + 512) >> 10;
+        h1[r] = std::min(n.qa, std::max(0, s));
+    }
+    int64_t outSum = n.outB;
+    for (int r = 0; r < 32; r++) {
+        const int16_t* w = n.l2W.data() + (size_t)r * 32;
+        int32_t s = n.l2B[r];
+        for (int i = 0; i < 32; i++) s += h1[i] * (int32_t)w[i];
+        s = (s + 512) >> 10;
+        const int32_t h2 = std::min(n.qa, std::max(0, s));
+        outSum += (int64_t)n.outW[r] * h2;
+    }
+    return (int)(outSum * n.scale / ((int64_t)n.qa * n.qo));
+}
+int hkp64EvalFull(const Board& b) {
+    const HKP64NNUE& n = g_hkp64;
+    alignas(64) int16_t acc[2][256];
+    for (int persp = 0; persp < 2; persp++) {
+        std::copy(n.ftB.begin(), n.ftB.end(), acc[persp]);
+        const int ksqO = hkpKingSq(b, persp);
+        for (int c = 0; c < 2; c++) {
+            for (int p = 0; p < 5; p++) {
+                U64 bb = b.pc[c][p];
+                while (bb) {
+                    const int sq = popLsb(bb);
+                    const int16_t* row = n.ftW.data() + hkp64Idx(ksqO, c, p, sq, persp) * 256;
+                    for (int i = 0; i < 256; i++) acc[persp][i] = (int16_t)(acc[persp][i] + row[i]);
+                }
+            }
+        }
+    }
+    return hkp64Out(acc[b.stm], acc[b.stm ^ 1]);
+}
+void hkpCopyAndApplyPersp(const int16_t* __restrict s, int16_t* __restrict d,
+                          const Board& par, const Move& m, int ksqO, int persp) {
+    const int h = 256, us = par.stm, them = us ^ 1, p = par.mb[m.from];
+    int addP[2], addS[2], addSide[2], subP[2], subS[2], subSide[2], na = 0, ns = 0;
+    auto add = [&](int c, int pt, int sq) { if (pt != KING) { addSide[na] = c; addP[na] = pt; addS[na] = sq; na++; } };
+    auto sub = [&](int c, int pt, int sq) { if (pt != KING) { subSide[ns] = c; subP[ns] = pt; subS[ns] = sq; ns++; } };
+    if (m.flags & F_EP) sub(them, PAWN, us == WHITE ? m.to - 8 : m.to + 8);
+    else if (m.flags & F_CAPTURE) sub(them, par.mb[m.to], m.to);
+    sub(us, p, m.from);
+    add(us, m.promo ? m.promo : p, m.to);
+    if (m.flags & F_CASTLE) {
+        if (m.to > m.from) { sub(us, ROOK, m.to + 1); add(us, ROOK, m.to - 1); }
+        else               { sub(us, ROOK, m.to - 2); add(us, ROOK, m.to + 1); }
+    }
+    if (na == 0 && ns == 0) {
+        std::memcpy(d, s, (size_t)h * sizeof(int16_t));
+        return;
+    }
+    const int16_t* ftW = g_hkp64.ftW.data();
+    const int16_t *ar[2] = {nullptr, nullptr}, *sr[2] = {nullptr, nullptr};
+    for (int k = 0; k < na; k++) ar[k] = ftW + hkp64Idx(ksqO, addSide[k], addP[k], addS[k], persp) * h;
+    for (int k = 0; k < ns; k++) sr[k] = ftW + hkp64Idx(ksqO, subSide[k], subP[k], subS[k], persp) * h;
+    if (na == 0 && ns == 1) {
+#if defined(__x86_64__) || defined(_M_X64)
+        if (g_hasAVX2) { accSubCopyAVX2(s, d, sr[0], h); return; }
+#endif
+        for (int i = 0; i < h; i++) d[i] = (int16_t)(s[i] - sr[0][i]);
+        return;
+    }
+#if defined(__x86_64__) || defined(_M_X64)
+    if (g_hasAVX2) {
+        if (na == 1 && ns == 1) accFusedAVX2_11(s, d, ar[0], sr[0], h);
+        else if (na == 1 && ns == 2) accFusedAVX2_12(s, d, ar[0], sr[0], sr[1], h);
+        else accFusedAVX2_22(s, d, ar[0], ar[1], sr[0], sr[1], h);
+        return;
+    }
+#endif
+    if (na == 1 && ns == 1) accFused<1, 1>(s, d, ar, sr, h);
+    else if (na == 1 && ns == 2) accFused<1, 2>(s, d, ar, sr, h);
+    else accFused<2, 2>(s, d, ar, sr, h);
+}
+
 // From-scratch evaluation (used by the CLI "eval" mode and as the reference in NNUE_CHECK builds).
 int nnueEvalFull(const Board& b) {
+    if (g_useHKP64) return hkp64EvalFull(b);
     if (g_useNNUE768) return nnue768Eval(b);
     if (g_useBucketedNNUE) return bucketedNNUEEval(b);
     Acc t;
@@ -1879,7 +2139,15 @@ int evaluate(const Board& b) {
 
 // ---------- Search ----------
 constexpr int INF = 32000, MATE = 31000, MAX_PLY = 100;
-std::atomic<bool> g_stop{false};  // set by the UCI thread to interrupt a running search
+std::atomic<bool> g_stop{false};       // set by the UCI thread to interrupt a running search
+std::atomic<bool> g_pondering{false};  // true while searching in UCI "go ponder" mode before "ponderhit"/"stop"
+std::atomic<int64_t> g_ponderHitNs{0}; // steady_clock timestamp (ns) when "ponderhit" started our real clock
+bool g_uciPonderOpt = false;
+
+static inline int64_t nowSteadyNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 // ---------- Transposition table ----------
 // Lock-free so that all search threads can share it: a slot is two 64-bit words {key ^ data, data}. A torn
@@ -2009,6 +2277,7 @@ constexpr int FEAT_DEFAULT = 460799;
 constexpr int FEAT_MAX = 1048575;
 int g_feat = FEAT_DEFAULT;
 int g_contempt = 0;
+int g_aggression = 0;  // Mikhail Tal king-attacking personality (0 = neutral, 100 = Tal, up to 200)
 
 constexpr int HIST_MAX = 16384;
 template <class T> inline void updateHist(T& h, int bonus) { h = (T)(h + bonus - (int)h * std::abs(bonus) / HIST_MAX); }
@@ -2079,14 +2348,30 @@ struct Search {
         uint32_t gen = 0;
     };
     FinnyEntry finny[2][2][NN_BUCKETS];
+    struct HKPFinnyEntry {
+        alignas(64) int16_t v[256];
+        U64 pc[2][5] = {};
+        uint32_t gen = 0;
+    };
+    HKPFinnyEntry finnyHKP[2][64];
+    int lastContemptRootColor = -1;
     int rootBest = -INF;
     int lastScore = 0;  // score (side-to-move view) of the last completed iteration
     bool hasPv = false;
+    bool wasPonder = false;
+    std::string lastInfoLine;
 
     Search() { clearHeuristics(); }
 
     double elapsedMs() const {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+    double clockElapsedMs() const {
+        if (!wasPonder) return elapsedMs();
+        if (g_pondering.load(std::memory_order_relaxed)) return 0.0;
+        const int64_t hitNs = g_ponderHitNs.load(std::memory_order_acquire);
+        if (hitNs <= 0) return 0.0;
+        return std::max(0.0, (double)(nowSteadyNs() - hitNs) * 1e-6);
     }
     int drawScore(const Board& b) const {
         return b.stm == rootColor ? g_contempt : -g_contempt;
@@ -2094,7 +2379,7 @@ struct Search {
     void checkTime() {
         if (isHelper) g_helperNodes.fetch_add(2048, std::memory_order_relaxed);
         if (g_stop.load(std::memory_order_relaxed) || (isHelper && g_helperStop.load(std::memory_order_relaxed)) ||
-            nodes >= nodeLimit || elapsedMs() >= hardMs)
+            nodes >= nodeLimit || clockElapsedMs() >= hardMs)
             stopped = true;
     }
 
@@ -2187,6 +2472,77 @@ struct Search {
         }
     }
 
+    void finnyRefreshHKP(int16_t* __restrict dst, const Board& b, int ksqO, int persp) {
+        const HKP64NNUE& n = g_hkp64;
+        constexpr int h = 256;
+        HKPFinnyEntry& fe = finnyHKP[persp][ksqO];
+        if (fe.gen != g_nnGen) {
+            std::memcpy(fe.v, n.ftB.data(), (size_t)h * sizeof(int16_t));
+            std::memset(fe.pc, 0, sizeof fe.pc);
+            fe.gen = g_nnGen;
+        }
+        const int16_t* ftW = n.ftW.data();
+        for (int color = 0; color < 2; color++) {
+            for (int piece = 0; piece < 5; piece++) {
+                const U64 curBB = b.pc[color][piece];
+                const U64 oldBB = fe.pc[color][piece];
+                if (curBB == oldBB) continue;
+                U64 added = curBB & ~oldBB;
+                U64 removed = oldBB & ~curBB;
+                while (added) {
+                    const int sq = popLsb(added);
+                    const int16_t* __restrict row = ftW + hkp64Idx(ksqO, color, piece, sq, persp) * h;
+#if defined(__x86_64__) || defined(_M_X64)
+                    if (g_hasAVX2) accAddRowAVX2(fe.v, row, h);
+                    else
+#endif
+                        for (int i = 0; i < h; i++) fe.v[i] = (int16_t)(fe.v[i] + row[i]);
+                }
+                while (removed) {
+                    const int sq = popLsb(removed);
+                    const int16_t* __restrict row = ftW + hkp64Idx(ksqO, color, piece, sq, persp) * h;
+#if defined(__x86_64__) || defined(_M_X64)
+                    if (g_hasAVX2) accSubRowAVX2(fe.v, row, h);
+                    else
+#endif
+                        for (int i = 0; i < h; i++) fe.v[i] = (int16_t)(fe.v[i] - row[i]);
+                }
+                fe.pc[color][piece] = curBB;
+            }
+        }
+        std::memcpy(dst, fe.v, (size_t)h * sizeof(int16_t));
+    }
+
+    void ensureHKPPersp(int ply, const Board& b, int persp) {
+        AccNode& target = ast[ply];
+        if (target.bValid[persp] && target.bGen[persp] == g_nnGen) return;
+        const int ksqO = hkpKingSq(b, persp);
+        int start = ply;
+        while (start > 0 && ast[start - 1].bd != nullptr) {
+            const Board& par = *ast[start - 1].bd;
+            if (!ast[start].isNull && par.stm == persp && par.mb[ast[start].mv.from] == KING) break;
+            start--;
+            if (ast[start].bValid[persp] && ast[start].bGen[persp] == g_nnGen) break;
+        }
+        if (!(ast[start].bValid[persp] && ast[start].bGen[persp] == g_nnGen)) {
+            const Board& sb = (start == ply) ? b : *ast[start].bd;
+            finnyRefreshHKP(ast[start].acc.v[persp], sb, ksqO, persp);
+            ast[start].bValid[persp] = true;
+            ast[start].bGen[persp] = g_nnGen;
+        }
+        constexpr size_t bytes = 256 * sizeof(int16_t);
+        for (int k = start + 1; k <= ply; k++) {
+            if (ast[k].isNull) {
+                std::memcpy(ast[k].acc.v[persp], ast[k - 1].acc.v[persp], bytes);
+            } else {
+                hkpCopyAndApplyPersp(ast[k - 1].acc.v[persp], ast[k].acc.v[persp],
+                                     *ast[k - 1].bd, ast[k].mv, ksqO, persp);
+            }
+            ast[k].bValid[persp] = true;
+            ast[k].bGen[persp] = g_nnGen;
+        }
+    }
+
     int eval(const Board& b, int ply) {
         if (!g_useNNUE) {
             const int connected = (g_feat & 8192) ? connectedPawnScore(b) : 0;
@@ -2195,7 +2551,18 @@ struct Search {
         }
         if (insufficientMaterial(b)) return 0;
         int nnueScore;
-        if (g_useNNUE768 || (g_useBucketedNNUE && !g_bucketedNNUE.int16Safe)) {
+        if (g_useHKP64) {
+            ensureHKPPersp(ply, b, WHITE);
+            ensureHKPPersp(ply, b, BLACK);
+            nnueScore = hkp64Out(ast[ply].acc.v[b.stm], ast[ply].acc.v[b.stm ^ 1]);
+#ifdef NNUE_CHECK
+            const int ref = nnueEvalFull(b);
+            if (nnueScore != ref) {
+                std::cerr << "HKP64 NNUE MISMATCH at ply " << ply << ": got " << nnueScore << " expected " << ref << "\n";
+                std::abort();
+            }
+#endif
+        } else if (g_useNNUE768 || (g_useBucketedNNUE && !g_bucketedNNUE.int16Safe)) {
             nnueScore = nnueEvalFull(b);
         } else if (g_useBucketedNNUE) {
             ensureBucketedPersp(ply, b, WHITE);
@@ -2219,6 +2586,75 @@ struct Search {
             nnueScore = nnueOut(ast[ply].acc.v[b.stm], ast[ply].acc.v[b.stm ^ 1]);
         }
         int sc = nnueScore;
+        if (g_useHKP64 && g_hkpMatAnchor > 0) {
+            const int us = b.stm, them = us ^ 1;
+            const int mat = 20 * (popcount(b.pc[us][PAWN]) - popcount(b.pc[them][PAWN])) +
+                            65 * (popcount(b.pc[us][KNIGHT]) - popcount(b.pc[them][KNIGHT])) +
+                            68 * (popcount(b.pc[us][BISHOP]) - popcount(b.pc[them][BISHOP])) +
+                            115 * (popcount(b.pc[us][ROOK]) - popcount(b.pc[them][ROOK])) +
+                            240 * (popcount(b.pc[us][QUEEN]) - popcount(b.pc[them][QUEEN]));
+            sc += (mat * g_hkpMatAnchor) / 100;
+        }
+        if (g_contempt < 0 && std::abs(sc) < 200) {
+            const int phase = popcount(b.pc[WHITE][KNIGHT] | b.pc[BLACK][KNIGHT] |
+                                       b.pc[WHITE][BISHOP] | b.pc[BLACK][BISHOP]) +
+                              2 * popcount(b.pc[WHITE][ROOK] | b.pc[BLACK][ROOK]) +
+                              4 * popcount(b.pc[WHITE][QUEEN] | b.pc[BLACK][QUEEN]);
+            const int antiDraw = std::min(16, -g_contempt);
+            const int closeScale = std::min(120, 200 - std::abs(sc));
+            const int rootBonus = ((phase - 12) * antiDraw * closeScale) / (24 * 120 * 2);
+            sc += (b.stm == rootColor) ? rootBonus : -rootBonus;
+        }
+        // Eval-aware Active Attacking & Anti-Passivity tie-breaker (O(1) bitmask ops, zero loops):
+        // - When not yet ahead or behind (rootEval <= 50), boost attacking/activity pressure (up to 16 cp).
+        // - Between +1.50 and +3.00, smoothly taper aggression down; above +3.00, drop aggression to 0 to convert cleanly.
+        const int rootEval = (b.stm == rootColor) ? sc : -sc;
+        if (g_aggression > 0 && rootEval > -600 && rootEval < 300) {
+            const int effAggr = (rootEval <= 50) ? (g_aggression * 5) / 4
+                              : (rootEval < 150) ? g_aggression
+                                                 : (g_aggression * (300 - rootEval)) / 150;
+            const int us = rootColor, them = us ^ 1;
+            const int wk = lsb(b.pc[us][KING]), ek = lsb(b.pc[them][KING]);
+            const int wf = wk & 7, ef = ek & 7;
+            const bool ourKingSafe = (wf <= 2 || wf >= 5) && popcount(shieldMask[us][wk] & b.pc[us][PAWN]) >= 2;
+            const U64 enemyHalf = (us == WHITE) ? 0xFFFFFFFF00000000ULL : 0x00000000FFFFFFFFULL;
+            const U64 ourBackRank = (us == WHITE) ? 0x00000000000000FFULL : 0xFF00000000000000ULL;
+            const U64 ourPieces = b.occ[us] ^ b.pc[us][PAWN] ^ b.pc[us][KING];
+            int dyn = 0;
+            if (ourKingSafe || rootEval < 0)
+                dyn += popcount(ourPieces & enemyHalf) * 2 - popcount(ourPieces & ourBackRank);
+            if (ourKingSafe) {
+                if (b.pc[us][QUEEN] && (ef <= 2 || ef >= 5)) {
+                    const int broken = std::max(0, 3 - popcount(shieldMask[them][ek] & b.pc[them][PAWN]));
+                    dyn += broken * 3;
+                }
+                const U64 wingPawns = b.pc[us][PAWN] & (fileMask[ef] | adjFileMask[ef]);
+                const U64 rank56 = (us == WHITE) ? 0x00FFFF0000000000ULL : 0x0000000000FFFF00ULL;
+                dyn += popcount(wingPawns & rank56) * 3;
+            }
+            if (dyn != 0) {
+                const int cap = (rootEval <= 50) ? 16 : 12;
+                const int activeBonus = (std::max(-4, std::min(dyn, cap)) * effAggr) / 100;
+                sc += (b.stm == rootColor) ? activeBonus : -activeBonus;
+            }
+        }
+        // Endgame Mop-Up: ONLY when overwhelmingly ahead (|sc| > 550) in low-piece endings (<= 8 pieces),
+        // gently herding the losing King to the edge/corner without distorting close 1-pawn Rook endgames.
+        if (std::abs(sc) > 550) {
+            const int pieces = popcount(b.all);
+            if (pieces <= 8) {
+                const int win = (sc > 0) ? b.stm : (b.stm ^ 1);
+                const int lose = win ^ 1;
+                const int wk = lsb(b.pc[win][KING]), lk = lsb(b.pc[lose][KING]);
+                const int wf = wk & 7, wr = wk >> 3, lf = lk & 7, lr = lk >> 3;
+                const int edgeDist = std::max(3 - lf, lf - 4) + std::max(3 - lr, lr - 4);
+                const int kDist = std::abs(wf - lf) + std::abs(wr - lr);
+                const int rawMop = edgeDist * 4 + (14 - kDist) * 2;
+                const int ramp = std::min(std::abs(sc) - 550, 300);
+                const int mop = (rawMop * ramp) / 300;
+                sc += (sc > 0) ? mop : -mop;
+            }
+        }
         if (b.half > 30) sc = sc * (110 - std::min(b.half, 100)) / 80;
         return sc;
     }
@@ -2796,6 +3232,7 @@ struct Search {
         std::memset(prevRootNodes, 0, sizeof prevRootNodes);
         nodes = 0; stopped = false; hasPv = false; hardMs = hardMsIn; lastScore = 0;
         completedDepth = 0; completedScore = -INF; completedMove = Move();
+        if (!isHelper) lastInfoLine.clear();
         if (g_feat & 16) {  // keep what was learned earlier in the game, but age it
             for (int* p = &hist[0][0][0]; p != &hist[0][0][0] + 2 * 64 * 64; ++p) *p /= 2;
             for (int16_t* p = &contHist[0][0][0][0]; p != &contHist[0][0][0][0] + 6 * 64 * 6 * 64; ++p) *p /= 2;
@@ -2835,7 +3272,14 @@ struct Search {
                     wdl == TB_BLESSED_LOSS ? "blessed loss" :
                     wdl == TB_LOSS ? "loss" : "draw";
                 emit(std::string("info string Syzygy root hit: ") + outcome);
-                if (wdl != TB_DRAW || root.half >= 80) return tbMove;
+                if (wdl != TB_DRAW || root.half >= 80) {
+                    const int tbSc = wdl == TB_WIN ? 20000 : wdl == TB_CURSED_WIN ? 100 :
+                                     wdl == TB_BLESSED_LOSS ? -100 : wdl == TB_LOSS ? -20000 : 0;
+                    lastInfoLine = "info depth 1 score cp " + std::to_string(tbSc) +
+                                   " nodes 1 nps 1000 time 1 pv " + moveStr(tbMove);
+                    if (verbose) emit(lastInfoLine);
+                    return tbMove;
+                }
                 // In a tablebase draw, filter root moves to guaranteed non-losing tablebase moves and search normally
                 // so the engine keeps material/pressure instead of throwing pieces away into an instant 0.00 draw.
                 std::vector<Move> safeDraws;
@@ -2868,7 +3312,13 @@ struct Search {
         } restoreRestrict{this, autoRestrictedDraw};
         Move best = legalMoves.m[0];  // fallback if we run out of time at depth 1
         iterBest = best;
-        if (!isHelper && legalMoves.n == 1 && softMs < 1e17) return best;  // forced move: don't burn clock
+        if (!isHelper && legalMoves.n == 1 && softMs < 1e17) {
+            const int onlySc = eval(root, 0);
+            lastInfoLine = "info depth 1 score cp " + std::to_string(std::max(-20000, std::min(20000, onlySc))) +
+                           " nodes 1 nps 1000 time 1 pv " + moveStr(best);
+            if (verbose) emit(lastInfoLine);
+            return best;  // forced move: don't burn clock
+        }
 
         // Helper threads skip some depths so that they spread over different parts of the tree.
         static const int skipSize[20] = {1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4};
@@ -2916,7 +3366,8 @@ struct Search {
                         os << "cp " << std::max(-20000, std::min(20000, scOut));
                     os << " nodes " << totalNodes << " nps " << (U64)(totalNodes * 1000.0 / std::max(ms, 1.0))
                        << " time " << (long long)ms << " pv " << moveStr(best);
-                    emit(os.str());
+                    lastInfoLine = os.str();
+                    emit(lastInfoLine);
                     lastEmittedBest = best;
                 }
                 break;
@@ -2943,7 +3394,8 @@ struct Search {
                     os << "cp " << std::max(-20000, std::min(20000, score));
                 os << " nodes " << totalNodes << " nps " << (U64)(totalNodes * 1000.0 / std::max(ms, 1.0))
                    << " time " << (long long)ms << " pv " << pvString(best);
-                emit(os.str());
+                lastInfoLine = os.str();
+                emit(lastInfoLine);
                 lastEmittedBest = best;
             }
 
@@ -2951,6 +3403,7 @@ struct Search {
             if (isHelper) continue;                         // helpers run until the main thread stops them
             double iterMs = ms - prevMs;
             prevMs = ms;
+            if (g_pondering.load(std::memory_order_relaxed)) continue;
             double soft = softMs;
             if ((g_feat & 1024) && softMs < 1e17 && d >= 6) {
                 // Spend less when the best move is stable and dominates the root, more under uncertainty
@@ -2964,6 +3417,13 @@ struct Search {
                 const bool queensOnBoard = (root.pc[WHITE][QUEEN] | root.pc[BLACK][QUEEN]) != 0;
                 if (!queensOnBoard && stability >= 4 && frac > 0.88 && scoreSwing <= 8) scale *= 0.88;
                 soft = softMs * scale;
+            }
+            if (wasPonder && soft < 1e17) {
+                const double realMs = clockElapsedMs();
+                const double ponderMs = std::max(0.0, ms - realMs);
+                const double effSoft = std::max(soft * 0.30, soft - 0.65 * ponderMs);
+                if (realMs >= effSoft || realMs + 2.0 * iterMs > std::min(hardMs, effSoft * 2.5 + 50.0)) break;
+                continue;
             }
             // Next depth usually costs ~2x+ the last one: skip it if it would exceed hard limit.
             if (ms >= soft || ms + 2.0 * iterMs > std::min(hardMs, soft * 2.5)) break;
@@ -2990,7 +3450,7 @@ bool applyMoveStr(Board& b, const std::string& s) {
 bool isGoParameter(const std::string& token) {
     return token == "depth" || token == "movetime" || token == "wtime" || token == "btime" ||
            token == "winc" || token == "binc" || token == "movestogo" || token == "nodes" ||
-           token == "infinite" || token == "perft" || token == "searchmoves";
+           token == "infinite" || token == "ponder" || token == "perft" || token == "searchmoves";
 }
 
 std::vector<Move> parseSearchMoves(const Board& board, const std::vector<std::string>& tokens) {
@@ -3014,9 +3474,10 @@ std::vector<Move> parseSearchMoves(const Board& board, const std::vector<std::st
 std::thread worker;
 bool searchIsInfinite = false;
 void stopSearch() {
-    g_stop = true;
+    g_pondering.store(false, std::memory_order_release);
+    g_stop.store(true, std::memory_order_release);
     if (worker.joinable()) worker.join();
-    g_stop = false;
+    g_stop.store(false, std::memory_order_relaxed);
 }
 
 void uciLoop() {
@@ -3030,14 +3491,17 @@ void uciLoop() {
         std::string cmd;
         is >> cmd;
         if (cmd == "uci") {
-            emit("id name BitChess 0.9.4\nid author you\noption name Hash type spin default 32 min 1 max 32768\n"
+            emit("id name BitChess 0.9.5\nid author you\noption name Hash type spin default 32 min 1 max 32768\n"
                  "option name Threads type spin default 1 min 1 max 64\n"
+                 "option name Ponder type check default false\n"
                  "option name Move Overhead type spin default 10 min 0 max 5000\n"
                  "option name Clear Hash type button\n"
                  "option name SyzygyPath type string default <empty>\n"
                  "option name SyzygyProbeLimit type spin default 7 min 0 max 7\n"
                  "option name Contempt type spin default 0 min -100 max 100\n"
-                 "option name EvalFile type string default models/nnue_full_h512.bin\noption name UseNNUE type check default true\n"
+                 "option name Aggression type spin default 0 min 0 max 200\n"
+                 "option name HKPMatAnchor type spin default 100 min 0 max 200\n"
+                 "option name EvalFile type string default models/nnue_v3_h768.bin\noption name UseNNUE type check default true\n"
                  "option name Features type spin default " + std::to_string(g_feat) + " min 0 max " + std::to_string(FEAT_MAX) + "\n"
                  "info string " + g_nnueInfo + "\nuciok");
         } else if (cmd == "isready") {
@@ -3064,25 +3528,42 @@ void uciLoop() {
                 if (g_contempt != contempt) {
                     g_contempt = contempt;
                     searcher.ownTT.clear();
+                    searcher.lastContemptRootColor = -1;
                 }
+            }
+            else if (name == "Aggression" && !value.empty()) {
+                const int aggr = std::max(0, std::min(200, std::stoi(value)));
+                if (g_aggression != aggr) {
+                    g_aggression = aggr;
+                    searcher.ownTT.clear();
+                    searcher.lastContemptRootColor = -1;
+                }
+            }
+            else if (name == "HKPMatAnchor" && !value.empty()) {
+                g_hkpMatAnchor = std::max(0, std::min(200, std::stoi(value)));
+                searcher.ownTT.clear();
             }
             else if (name == "SyzygyPath") {
                 std::string info;
                 configureSyzygy(value == "<empty>" ? "" : value, info);
                 emit("info string " + info);
             }
-            else if (name == "Clear Hash") { searcher.ownTT.clear(); searcher.clearHeuristics(); }
+            else if (name == "Clear Hash") { searcher.ownTT.clear(); searcher.clearHeuristics(); searcher.lastContemptRootColor = -1; }
             else if (name == "EvalFile" && !value.empty()) {
                 if (!loadNNUE(value)) g_nnueInfo = "NNUE load FAILED: " + value + " (" + g_nnueError + ")";
+                searcher.ownTT.clear();
                 emit("info string " + g_nnueInfo);
+            } else if (name == "Ponder") {
+                g_uciPonderOpt = (value == "true");
             } else if (name == "UseNNUE") {
                 g_useNNUE = (value == "true") &&
-                    (g_nnue.h > 0 || g_bucketedNNUE.h > 0 || g_useNNUE768);
+                    (g_nnue.h > 0 || g_bucketedNNUE.h > 0 || g_useNNUE768 || g_useHKP64);
                 g_nnGen++;
             }
         } else if (cmd == "ucinewgame") {
             stopSearch();
             searcher.ownTT.clear();
+            searcher.lastContemptRootColor = -1;
             searcher.clearHeuristics();
             for (auto& h : g_helpers) h->clearHeuristics();
             board.setFen(START_FEN);
@@ -3111,7 +3592,7 @@ void uciLoop() {
             double movetime = -1, wtime = -1, btime = -1, winc = 0, binc = 0;
             int movestogo = 0;
             long long nodeLim = -1;
-            bool infinite = false, doPerft = false, restrictRootMoves = false;
+            bool infinite = false, isPonder = false, doPerft = false, restrictRootMoves = false;
             std::string tok;
             std::vector<std::string> goArgs;
             while (is >> tok) goArgs.push_back(tok);
@@ -3131,6 +3612,7 @@ void uciLoop() {
                 else if (tok == "movestogo" && i < goArgs.size()) movestogo = std::stoi(goArgs[i++]);
                 else if (tok == "nodes" && i < goArgs.size()) nodeLim = std::stoll(goArgs[i++]);
                 else if (tok == "infinite") infinite = true;
+                else if (tok == "ponder") isPonder = true;
                 else if (tok == "perft" && i < goArgs.size()) { doPerft = true; depth = std::stoi(goArgs[i++]); }
             }
             if (doPerft) {
@@ -3163,31 +3645,38 @@ void uciLoop() {
                     soft = opt * softFactor;
                     hard = std::max(1.0, std::min(opt * 3.0, myTime * 0.42));
                 } else {
-                    const double opt = myTime / (movestogo > 0 ? movestogo + 1 : 23);
+                    const double movesLeftNoInc = (myTime <= 70000) ? 32.0 : 25.0;
+                    const double opt = myTime / (movestogo > 0 ? movestogo + 1 : movesLeftNoInc);
                     if (g_feat & 4096) {
-                        double scale = myTime < 6000 ? 0.30 : myTime < 15000 ? 0.48 : myTime < 45000 ? 0.70 : 0.90;
+                        double scale = myTime < 3000 ? 0.22 : myTime < 8000 ? 0.34 : myTime < 20000 ? 0.52 : myTime < 45000 ? 0.72 : 0.88;
                         soft = opt * scale;
-                        hard = std::max(5.0, std::min(opt * 2.8, myTime * 0.35));
+                        hard = std::max(1.0, std::min(opt * 2.4, myTime * (myTime < 3000 ? 0.22 : 0.32)));
                     } else {
                         soft = opt * 0.4;
-                        hard = std::max(5.0, std::min(opt * 2.5, myTime * 0.4));
+                        hard = std::max(1.0, std::min(opt * 2.5, myTime * 0.35));
                     }
                 }
             }
             searcher.nodeLimit = nodeLim > 0 ? (U64)nodeLim : ~0ULL;
             searchIsInfinite = infinite;
+            g_ponderHitNs.store(0, std::memory_order_relaxed);
+            g_pondering.store(isPonder, std::memory_order_release);
+            searcher.wasPonder = isPonder;
+            for (auto& h : g_helpers) if (h) h->wasPonder = isPonder;
             Board root = board;
-            worker = std::thread([root, depth, soft, hard, infinite, restrictRootMoves, rootMoves]() {
+            worker = std::thread([root, depth, soft, hard, infinite, isPonder, restrictRootMoves, rootMoves]() {
                 searcher.rootMovesRestricted = restrictRootMoves;
                 searcher.rootMoves = rootMoves;
                 // Lazy SMP: helpers search the same root with their own heuristics and the shared TT.
-                if (g_contempt) searcher.ownTT.clear();
+                if ((g_contempt || g_aggression) && searcher.lastContemptRootColor != -1 && searcher.lastContemptRootColor != root.stm)
+                    searcher.ownTT.clear();
+                searcher.lastContemptRootColor = root.stm;
                 g_helperStop = false;
                 g_helperNodes = 0;
                 std::vector<std::thread> helperThreads;
                 for (int i = 0; !restrictRootMoves && i < (int)g_helpers.size(); i++) {
                     Search* h = g_helpers[i].get();
-                    h->isHelper = true; h->verbose = false; h->helperId = i + 1;
+                    h->isHelper = true; h->verbose = false; h->helperId = i + 1; h->wasPonder = isPonder;
                     h->tt = &searcher.ownTT; h->keys = searcher.keys; h->nodeLimit = ~0ULL;
                     helperThreads.emplace_back([h, root, depth, hard]() { h->think(root, depth, 1e18, hard); });
                 }
@@ -3213,6 +3702,12 @@ void uciLoop() {
                     }
                     if (mateThread) {
                         m = mateThread->completedMove;
+                        const int sc = mateThread->completedScore;
+                        const int mateMoves = sc > 0 ? (MATE - sc + 1) / 2 : -(MATE + sc) / 2;
+                        searcher.lastInfoLine = "info depth " + std::to_string(mateThread->completedDepth) +
+                                                " score mate " + std::to_string(mateMoves) +
+                                                " pv " + moveStr(m);
+                        emit(searcher.lastInfoLine);
                     } else if (threads.size() > 1) {
                         int64_t votes[64][64] = {};
                         int maxDepthForMove[64][64] = {};
@@ -3235,12 +3730,53 @@ void uciLoop() {
                         }
                     }
                 }
+                Move ponderMove;
+                if (m.from != m.to) {
+                    Board afterBest = root;
+                    afterBest.make(m);
+                    Move cand;
+                    if (sameMove(m, searcher.completedMove) && searcher.pvLen[0] >= 2) {
+                        cand = searcher.pv[0][1];
+                    } else {
+                        for (const auto& h : g_helpers) {
+                            if (h && sameMove(m, h->completedMove) && h->pvLen[0] >= 2) {
+                                cand = h->pv[0][1];
+                                break;
+                            }
+                        }
+                    }
+                    if (cand.from == cand.to) {
+                        TTEntry te;
+                        if (searcher.ownTT.probe(afterBest.key, te)) cand = te.move;
+                    }
+                    if (cand.from != cand.to && afterBest.half < 100 && !insufficientMaterial(afterBest)) {
+                        MoveList oppLegal;
+                        afterBest.genLegal(oppLegal);
+                        for (int i = 0; i < oppLegal.n; i++) {
+                            if (sameMove(oppLegal.m[i], cand)) {
+                                ponderMove = oppLegal.m[i];
+                                break;
+                            }
+                        }
+                    }
+                }
                 searcher.rootMovesRestricted = false;
                 searcher.rootMoves.clear();
-                if (infinite)  // UCI: an infinite search must not report until "stop"
-                    while (!g_stop) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                emit(std::string("bestmove ") + (m.from == m.to ? "0000" : moveStr(m)));
+                // UCI: an infinite or un-hit ponder search must not report bestmove until "stop" or "ponderhit".
+                if (infinite || g_pondering.load(std::memory_order_acquire))
+                    while ((infinite || g_pondering.load(std::memory_order_acquire)) &&
+                           !g_stop.load(std::memory_order_acquire))
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                if (isPonder && !g_stop.load(std::memory_order_acquire) && !searcher.lastInfoLine.empty())
+                    emit(searcher.lastInfoLine);
+                std::string bm = std::string("bestmove ") + (m.from == m.to ? "0000" : moveStr(m));
+                if (m.from != m.to && ponderMove.from != ponderMove.to)
+                    bm += " ponder " + moveStr(ponderMove);
+                emit(bm);
             });
+        } else if (cmd == "ponderhit") {
+            g_ponderHitNs.store(nowSteadyNs(), std::memory_order_release);
+            g_pondering.store(false, std::memory_order_release);
         } else if (cmd == "stop") {
             stopSearch();
         } else if (cmd == "status") {  // helper for test harnesses: game state of the current position
@@ -3258,8 +3794,11 @@ void uciLoop() {
             return;
         }
     }
-    // stdin closed (e.g. piped input): let a finite search finish, interrupt an infinite one.
-    if (searchIsInfinite) g_stop = true;
+    // stdin closed (e.g. piped input): let a finite search finish, interrupt an infinite/ponder one.
+    if (searchIsInfinite || g_pondering.load(std::memory_order_acquire)) {
+        g_pondering.store(false, std::memory_order_release);
+        g_stop.store(true, std::memory_order_release);
+    }
     if (worker.joinable()) worker.join();
 }
 
@@ -3440,10 +3979,10 @@ int main(int argc, char** argv) {
         size_t cut = exe.find_last_of("/\\");
         if (cut != std::string::npos) dir = exe.substr(0, cut + 1);
         const std::string candidates[] = {
-            dir + "models/nnue_full_h512.bin",
-            "models/nnue_full_h512.bin",
-            dir + "nnue_full_h512.bin",
-            "nnue_full_h512.bin",
+            dir + "models/nnue_v3_h768.bin",
+            "models/nnue_v3_h768.bin",
+            dir + "nnue_v3_h768.bin",
+            "nnue_v3_h768.bin",
             dir + "nnue.bin",
             "nnue.bin",
         };
