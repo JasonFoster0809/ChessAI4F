@@ -764,11 +764,12 @@ inline bool syzygyInRange(const Board& b) {
     return g_syzygyLargest != 0 && g_syzygyProbeLimit > 0 &&
            popcount(b.all) <= std::min((int)g_syzygyLargest, g_syzygyProbeLimit);
 }
-// WDL from the side to move's view (TB_LOSS .. TB_WIN) or TB_RESULT_FAILED. Fathom's WDL probe is thread safe, so
-// search threads call it without taking g_syzygyMutex (that mutex only guards tb_init / the root probe).
+// WDL from the side to move's view (TB_LOSS .. TB_WIN) or TB_RESULT_FAILED. Serialize via g_syzygyMutex on Windows
+// to prevent concurrent lazy table-init/probing races in Fathom across Lazy SMP helper threads.
 // Fathom requires castling == 0 and rule50 == 0: callers decide what a non-zero halfmove clock means for them.
 inline unsigned probeSyzygyWdl(const Board& b) {
     if (b.castling != 0) return TB_RESULT_FAILED;
+    std::lock_guard<std::mutex> lock(g_syzygyMutex);
     return tb_probe_wdl(
         b.occ[WHITE], b.occ[BLACK],
         b.pc[WHITE][KING] | b.pc[BLACK][KING],
