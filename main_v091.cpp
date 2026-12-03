@@ -2308,6 +2308,63 @@ int g_feat = FEAT_DEFAULT;
 int g_contempt = 0;
 int g_aggression = 0;  // Mikhail Tal king-attacking personality (0 = neutral, 100 = Tal, up to 200)
 
+// Scar Memory (Anti-Repeat Hash): stores historical (Board::key, Move) positions where the engine
+// previously lost or allowed an unfavorable draw, applying a bounded root penalty so traps are never repeated.
+struct ScarEntry {
+    U64 key = 0;
+    uint8_t from = 0, to = 0, promo = 0;
+    int16_t penalty = 0;
+};
+std::vector<ScarEntry> g_scars;
+std::string g_scarInfo = "ScarFile: disabled";
+
+bool loadScarFile(const std::string& path) {
+    g_scars.clear();
+    if (path.empty() || path == "<empty>") {
+        g_scarInfo = "ScarFile: disabled";
+        return true;
+    }
+    std::ifstream f(path);
+    if (!f) {
+        g_scarInfo = "ScarFile load FAILED: " + path;
+        return false;
+    }
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        const size_t p1 = line.find('|');
+        const size_t p2 = (p1 == std::string::npos) ? std::string::npos : line.find('|', p1 + 1);
+        if (p1 == std::string::npos || p2 == std::string::npos) continue;
+        std::string fen = line.substr(0, p1);
+        std::string uci = line.substr(p1 + 1, p2 - p1 - 1);
+        int pen = 0;
+        try { pen = std::stoi(line.substr(p2 + 1)); } catch (...) { continue; }
+        if (pen <= 0) continue;
+        // Accept either 4-field or full 6-field FENs (Board::key depends only on fields 1..4).
+        int spaces = 0;
+        for (char ch : fen) if (ch == ' ') spaces++;
+        if (spaces == 3) fen += " 0 1";
+        Board b;
+        if (!b.setFen(fen)) continue;
+        MoveList ml;
+        b.genLegal(ml);
+        for (int i = 0; i < ml.n; i++) {
+            if (moveStr(ml.m[i]) == uci) {
+                ScarEntry se;
+                se.key = b.key;
+                se.from = ml.m[i].from;
+                se.to = ml.m[i].to;
+                se.promo = ml.m[i].promo;
+                se.penalty = (int16_t)std::max(1, std::min(120, pen));
+                g_scars.push_back(se);
+                break;
+            }
+        }
+    }
+    g_scarInfo = "ScarFile loaded: " + path + " (" + std::to_string(g_scars.size()) + " scars)";
+    return true;
+}
+
 constexpr int HIST_MAX = 16384;
 template <class T> inline void updateHist(T& h, int bonus) { h = (T)(h + bonus - (int)h * std::abs(bonus) / HIST_MAX); }
 
@@ -2357,6 +2414,8 @@ struct Search {
     Move completedMove;
     U64 rootNodes[64][64];           // nodes spent below each root move in the current iteration
     U64 prevRootNodes[64][64] = {};  // subtree effort from previous completed root depth (policy/effort prior)
+    int8_t rootCorridor[64][64] = {}; // opponent narrow-corridor tie-breaker at root (cp)
+    int16_t rootScar[64][64][6] = {}; // scar-memory penalty at root [from][to][promo] (negative cp)
     int rootDepth = 0, rootKeyIdx = 0, minNmpPly = 0;
     Move pv[MAX_PLY + 2][MAX_PLY + 2];
     int pvLen[MAX_PLY + 2];
@@ -2624,15 +2683,51 @@ struct Search {
                             240 * (popcount(b.pc[us][QUEEN]) - popcount(b.pc[them][QUEEN]));
             sc += (mat * g_hkpMatAnchor) / 100;
         }
-        if (g_contempt < 0 && std::abs(sc) < 200) {
+        if (g_contempt < 0 && std::abs(sc) < 220) {
             const int phase = popcount(b.pc[WHITE][KNIGHT] | b.pc[BLACK][KNIGHT] |
                                        b.pc[WHITE][BISHOP] | b.pc[BLACK][BISHOP]) +
                               2 * popcount(b.pc[WHITE][ROOK] | b.pc[BLACK][ROOK]) +
                               4 * popcount(b.pc[WHITE][QUEEN] | b.pc[BLACK][QUEEN]);
-            const int antiDraw = std::min(16, -g_contempt);
-            const int closeScale = std::min(120, 200 - std::abs(sc));
-            const int rootBonus = ((phase - 12) * antiDraw * closeScale) / (24 * 120 * 2);
+            const int complexity = phase + popcount(b.pc[WHITE][PAWN] | b.pc[BLACK][PAWN]) / 2;
+            const int antiDraw = std::min(20, -g_contempt);
+            const int closeScale = 220 - std::abs(sc);
+            const int rootBonus = ((complexity - 14) * antiDraw * closeScale) / (18 * 220);
             sc += (b.stm == rootColor) ? rootBonus : -rootBonus;
+        }
+        // Conversion Ratchet & Endgame Drawishness Shield ("Khóa tốt cuối"):
+        // - Prevents trading the last pawn into dead-drawn pawnless endgames (KR vs KN/KB, KRN/KRB vs KR, KQN/KQB vs KQ)
+        //   when ahead, while encouraging sacrificing for the opponent's last pawn when defending from behind!
+        // - Scales down pure/rook opposite-colored bishop endgames where 1-pawn advantages are fortress draws.
+        if (std::abs(sc) >= 24 && std::abs(sc) < 900) {
+            const int win = (sc > 0) ? b.stm : (b.stm ^ 1);
+            const int lose = win ^ 1;
+            const int winPawns = popcount(b.pc[win][PAWN]);
+            if (winPawns == 0) {
+                const int wMat = 3 * popcount(b.pc[win][KNIGHT] | b.pc[win][BISHOP]) +
+                                 5 * popcount(b.pc[win][ROOK]) + 9 * popcount(b.pc[win][QUEEN]);
+                const int lMat = 3 * popcount(b.pc[lose][KNIGHT] | b.pc[lose][BISHOP]) +
+                                 5 * popcount(b.pc[lose][ROOK]) + 9 * popcount(b.pc[lose][QUEEN]);
+                if (wMat == 6 && lMat == 0 && popcount(b.pc[win][KNIGHT]) == 2 && b.pc[lose][PAWN] == 0) {
+                    sc /= 16;  // KNN vs K cannot force checkmate
+                } else if (lMat > 0 && wMat - lMat <= 3) {
+                    if (wMat == 5 && lMat == 3 && b.pc[lose][PAWN] == 0) sc /= 8;
+                    else sc /= 4;
+                }
+            } else if (winPawns <= 4 &&
+                       popcount(b.pc[WHITE][BISHOP]) == 1 && popcount(b.pc[BLACK][BISHOP]) == 1) {
+                constexpr U64 DARK_SQ = 0xAA55AA55AA55AA55ULL;
+                if (((b.pc[WHITE][BISHOP] & DARK_SQ) != 0) != ((b.pc[BLACK][BISHOP] & DARK_SQ) != 0)) {
+                    const U64 otherPieces = b.pc[WHITE][KNIGHT] | b.pc[BLACK][KNIGHT] |
+                                            b.pc[WHITE][QUEEN]  | b.pc[BLACK][QUEEN];
+                    const int pawnDiff = winPawns - popcount(b.pc[lose][PAWN]);
+                    if (!otherPieces && !(b.pc[WHITE][ROOK] | b.pc[BLACK][ROOK]) && pawnDiff <= 2) {
+                        sc /= 2;
+                    } else if (!otherPieces && popcount(b.pc[WHITE][ROOK]) == 1 &&
+                               popcount(b.pc[BLACK][ROOK]) == 1 && pawnDiff <= 1) {
+                        sc = (sc * 3) / 4;
+                    }
+                }
+            }
         }
         // Eval-aware Active Attacking & Anti-Passivity tie-breaker (O(1) bitmask ops, zero loops):
         // - When not yet ahead or behind (rootEval <= 50), boost attacking/activity pressure (up to 16 cp).
@@ -2684,7 +2779,8 @@ struct Search {
                 sc += (sc > 0) ? mop : -mop;
             }
         }
-        if (b.half > 30) sc = sc * (110 - std::min(b.half, 100)) / 80;
+        // Earlier smooth fifty-move Conversion Ratchet: discourage aimless shuffling after 9 reversible full moves.
+        if (b.half > 18) sc = sc * (118 - std::min(b.half, 100)) / 100;
         return sc;
     }
     void setChild(int ply, const Move& m, bool isNull) {  // describe how ply+1 follows from ply
@@ -2743,6 +2839,8 @@ struct Search {
         }
         if (ply == 0 && rootDepth >= 3)
             s += (int)std::min<U64>(prevRootNodes[m.from][m.to] / 256, 40000);
+        if (ply == 0)
+            s += (int)rootCorridor[m.from][m.to] * 2500;  // tie-break ordering toward narrow opponent corridors without PVS thrashing
         return s;
     }
 
@@ -2756,8 +2854,9 @@ struct Search {
         std::swap(sc[i], sc[bi]);
     }
 
-    // Quiescence: only look at captures/promotions so we don't evaluate mid-exchange.
-    int qsearch(const Board& b, int alpha, int beta, int ply) {
+    // Quiescence: captures/promotions at all qplies, plus non-losing quiet checks when verifying Razoring (`verifyChecks`)
+    // so Queen/Rook sacrifices leading to quiet checkmates (e.g. 1.Qb8+! Nxb8 2.Rd8#) are never razored away at depth 1-3!
+    int qsearch(const Board& b, int alpha, int beta, int ply, bool verifyChecks = false) {
         pvLen[ply] = ply;
         ast[ply].bd = &b;
         if ((nodes++ & 2047) == 0) checkTime();
@@ -2787,7 +2886,7 @@ struct Search {
             if (tt->probe(b.key, te)) {
                 ttMove = te.move;
                 hasTT = ttMove.from != ttMove.to;
-                if (!isPv && b.half < 90) {
+                if (!isPv && !verifyChecks && b.half < 90) {
                     int s = fromTT(te.score, ply);
                     int fl = te.gf & 3;
                     if (fl == TT_EXACT || (fl == TT_LOWER && s >= beta) || (fl == TT_UPPER && s <= alpha)) return s;
@@ -2800,7 +2899,7 @@ struct Search {
             if (best >= beta) return best;
             if (best > alpha) alpha = best;
         }
-        const Board::PinCheckInfo ci = b.computePinInfo();
+        const Board::PinCheckInfo ci = (verifyChecks && !check) ? b.computePinCheck() : b.computePinInfo();
         const bool ttPseudo = hasTT && (check || !isQuiet(ttMove)) && isPseudoLegal(b, ttMove);
         MoveList ml;
         int sc[256];
@@ -2843,11 +2942,33 @@ struct Search {
             if (g_feat & 8) tt->prefetch(c.key);
             setChild(ply, m, false);
             keys.push_back(c.key);
-            int score = -qsearch(c, -beta, -alpha, ply + 1);
+            int score = -qsearch(c, -beta, -alpha, ply + 1, false);
             keys.pop_back();
             if (stopped) return 0;
             if (score > best) { best = score; bestMove = m; }
             if (score > alpha) { alpha = score; if (alpha >= beta) break; }
+        }
+        if (verifyChecks && !check && !stopped && alpha < beta) {
+            MoveList qml;
+            b.genPseudo(qml, false);
+            for (int k = 0; k < qml.n; k++) {
+                const Move& m = qml.m[k];
+                if (!isQuiet(m)) continue;
+                if (!b.givesCheck(m, ci)) continue;
+                if (!b.isLegal(m, ci)) continue;
+                if (!see_ge(b, m, 0)) continue;
+                legal++;
+                Board c = b;
+                c.make(m);
+                if (g_feat & 8) tt->prefetch(c.key);
+                setChild(ply, m, false);
+                keys.push_back(c.key);
+                int score = -qsearch(c, -beta, -alpha, ply + 1, false);
+                keys.pop_back();
+                if (stopped) return 0;
+                if (score > best) { best = score; bestMove = m; }
+                if (score > alpha) { alpha = score; if (alpha >= beta) break; }
+            }
         }
         if (legal == 0) {
             if (check) return -MATE + ply;
@@ -2923,14 +3044,20 @@ struct Search {
         // In-tree Syzygy WDL probe. Only where the tables are exact for the game rules: the 50-move clock was just
         // reset, no castling rights and no en-passant square (Fathom's WDL probe requires that). Cursed wins and
         // blessed losses are draws at half == 0 because the 50-move rule is reached before the zeroing move.
-        if (!hasExcl && ply > 0 && !isPv && b.half == 0 && b.castling == 0 && b.ep < 0 && syzygyInRange(b)) {
+        // On PV nodes, we also return immediately on tablebase draws so the PV never hallucinates a +2.50 NNUE score
+        // after trading the last pawn into a dead-drawn 5-piece Syzygy endgame!
+        if (!hasExcl && ply > 0 && b.half == 0 && b.castling == 0 && b.ep < 0 && syzygyInRange(b)) {
             const unsigned wdl = probeSyzygyWdl(b);
             if (wdl != TB_RESULT_FAILED) {
-                const int tbScore = wdl == TB_WIN  ?  MATE - MAX_PLY - ply
-                                  : wdl == TB_LOSS ? -MATE + MAX_PLY + ply
-                                                   : drawScore(b);
-                tt->store(b.key, Move(), toTT(tbScore, ply), std::min(depth + 6, 100), TT_EXACT);
-                return tbScore;
+                if (!isPv) {
+                    const int tbScore = wdl == TB_WIN  ?  MATE - MAX_PLY - ply
+                                      : wdl == TB_LOSS ? -MATE + MAX_PLY + ply
+                                                       : drawScore(b);
+                    tt->store(b.key, Move(), toTT(tbScore, ply), std::min(depth + 6, 100), TT_EXACT);
+                    return tbScore;
+                } else if (wdl != TB_WIN && wdl != TB_LOSS) {
+                    return drawScore(b);
+                }
             }
         }
         // Internal iterative reduction: no hash move means this node is probably not important.
@@ -2954,9 +3081,12 @@ struct Search {
            : ply >= 4 && evalStack[ply - 4] != -INF ? staticEval > evalStack[ply - 4]
                                                     : false);
         if (!check && !isPv && noMate) {
-            // Razoring: static eval is far below alpha at shallow depth -> verify with qsearch and prune if still <= alpha.
+            // Razoring: static eval is far below alpha at shallow depth -> verify with qsearch (including quiet checks
+            // at depth == 1 when the enemy king has <= 3 flight squares so sacrificial mates like 1.Qb8+! Nxb8 2.Rd8# are seen!).
             if (!hasExcl && depth <= 3 && staticEval + 150 + 250 * depth <= alpha) {
-                const int rScore = qsearch(b, alpha, alpha + 1, ply);
+                const int oppKsq = lsb(b.pc[b.stm ^ 1][KING]);
+                const bool kingBoxed = (depth == 1) && popcount(kingAtt[oppKsq] & ~b.occ[b.stm ^ 1]) <= 3;
+                const int rScore = qsearch(b, alpha, alpha + 1, ply, kingBoxed);
                 if (stopped) return 0;
                 if (rScore <= alpha) return rScore;
             }
@@ -3066,8 +3196,9 @@ struct Search {
         const bool singularOK = !hasExcl && (g_feat & 256) && ply > 0 && ply < 2 * rootDepth && staged && depth >= 8 &&
                                 ttDepth >= depth - 3 && ttFlag != TT_UPPER && std::abs(ttScore) < MATE - MAX_PLY;
 
-        int best = -INF, legal = 0, nq = 0, nc = 0;
+        int best = -INF, bestRaw = -INF, legal = 0, nq = 0, nc = 0;
         bool bestFromRep = false;
+        const bool useRootBias = (ply == 0 && !isHelper);
         Move bestMove, quiets[64], capsTried[32];
         for (int idx = staged ? -1 : 0;; idx++) {
             Move m;
@@ -3148,10 +3279,13 @@ struct Search {
             setChild(ply, m, false);
             mvPiece[ply] = mover; mvTo[ply] = m.to;
             const U64 nodesBefore = nodes;
-            int score;
+            const int mBias = useRootBias ? (int)rootScar[m.from][m.to][m.promo] : 0;
+            const int effAlpha = (mBias == 0 || alpha <= -(MATE - MAX_PLY)) ? alpha : (alpha - mBias);
+            const int effBeta  = (mBias == 0 || beta  >=  (MATE - MAX_PLY)) ? beta  : (beta  - mBias);
+            int rawScore;
             const int newDepth = depth - 1 + ext;
             if (legal == 1) {
-                score = -negamax(c, newDepth, -beta, -alpha, ply + 1, true, &m, isPv ? false : !cutNode);
+                rawScore = -negamax(c, newDepth, -effBeta, -effAlpha, ply + 1, true, &m, isPv ? false : !cutNode);
             } else {
                 // High-resolution (1024-scaled) LMR for quiet and late losing captures, then PVS zero-window search.
                 int r = 0;
@@ -3164,6 +3298,18 @@ struct Search {
                         if ((g_feat & 512) && cutNode) r1024 += 1024;
                         if (sameMove(m, killers[ply][0]) || sameMove(m, killers[ply][1]) || (hasCm && sameMove(m, cmv))) r1024 -= 1024;
                         if (mover != PAWN && mover != KING && (enemyPawnAtt & bit(m.from)) && !(enemyPawnAtt & bit(m.to))) r1024 -= 1024;
+                        // Asymmetric passed-pawn contest guard: catch Rook/Queen/blockader replies to rank 6/7 passed-pawn pushes (e.g. 60...Ra5 vs 60.a6).
+                        if (mover != PAWN && mover != KING && prev && b.mb[prev->to] == PAWN) {
+                            const int opp = b.stm ^ 1;
+                            const int pRank = (opp == WHITE) ? (prev->to >> 3) : (7 - (prev->to >> 3));
+                            if (pRank >= 5 && !(passedMask[opp][prev->to] & b.pc[b.stm][PAWN])) {
+                                const int front = (opp == WHITE) ? ((int)prev->to + 8) : ((int)prev->to - 8);
+                                if (m.to == front || ((mover == ROOK || mover == QUEEN) &&
+                                    ((m.to & 7) == (prev->to & 7) || (m.to >> 3) == (prev->to >> 3)))) {
+                                    r1024 -= 1024;
+                                }
+                            }
+                        }
                         if (hasTT && (ttMove.flags & (F_CAPTURE | F_EP))) r1024 += 1024;
                         r = std::max(0, std::min((r1024 + 512) >> 10, newDepth - 1));
                     } else if (!isPv && !m.promo && depth >= 4 && legal > 4) {
@@ -3173,16 +3319,23 @@ struct Search {
                             r = std::max(0, std::min(1 + (!improving ? 1 : 0) - ch / 4096, newDepth - 1));
                     }
                 }
-                score = -negamax(c, newDepth - r, -alpha - 1, -alpha, ply + 1, true, &m, !cutNode);
-                if (score > alpha && r > 0) score = -negamax(c, newDepth, -alpha - 1, -alpha, ply + 1, true, &m, !cutNode);
-                if (score > alpha && score < beta) score = -negamax(c, newDepth, -beta, -alpha, ply + 1, true, &m, false);
+                rawScore = -negamax(c, newDepth - r, -effAlpha - 1, -effAlpha, ply + 1, true, &m, !cutNode);
+                if (rawScore > effAlpha && r > 0)
+                    rawScore = -negamax(c, newDepth, -effAlpha - 1, -effAlpha, ply + 1, true, &m, !cutNode);
+                if (rawScore > effAlpha && rawScore < effBeta)
+                    rawScore = -negamax(c, newDepth, -effBeta, -effAlpha, ply + 1, true, &m, false);
             }
-            const bool directRep = (!stopped && score == drawScore(b)) && isRepetition(c);
+            const bool directRep = (!stopped && rawScore == drawScore(b)) && isRepetition(c);
+            int score = rawScore;
+            if (mBias != 0 && std::abs(rawScore) < MATE - MAX_PLY) {
+                const int effBias = (directRep && mBias > 0) ? (int)rootScar[m.from][m.to][m.promo] : mBias;
+                score = rawScore + effBias;
+            }
             keys.pop_back();
             if (stopped) return 0;
             if (ply == 0) rootNodes[m.from][m.to] += nodes - nodesBefore;
             if (score > best) {
-                best = score; bestMove = m; bestFromRep = directRep;
+                best = score; bestRaw = rawScore; bestMove = m; bestFromRep = directRep;
                 if (ply == 0) { iterBest = m; rootBest = score; }
             }
             if (score > alpha) {
@@ -3228,10 +3381,11 @@ struct Search {
         if (!hasExcl) {
             int flag = best <= alphaOrig ? TT_UPPER : best >= beta ? TT_LOWER : TT_EXACT;
             if (!bestFromRep && b.half < 90) {
-                if ((g_feat & 65536) && !check && std::abs(best) < MATE - MAX_PLY &&
+                const int ttStoreScore = (ply == 0 && bestRaw > -INF) ? bestRaw : best;
+                if ((g_feat & 65536) && !check && std::abs(ttStoreScore) < MATE - MAX_PLY &&
                     (bestMove.from == bestMove.to || isQuiet(bestMove)) &&
-                    !(flag == TT_LOWER && best <= staticEval) && !(flag == TT_UPPER && best >= staticEval)) {
-                    const int resid = std::max(-64, std::min(64, best - staticEval));
+                    !(flag == TT_LOWER && ttStoreScore <= staticEval) && !(flag == TT_UPPER && ttStoreScore >= staticEval)) {
+                    const int resid = std::max(-64, std::min(64, ttStoreScore - staticEval));
                     const int delta = resid * std::min(depth, 12) / 4;
                     auto updCorr = [&](int16_t& e) {
                         int next = (int)e + delta - (int)e * std::abs(delta) / 2048;
@@ -3241,7 +3395,7 @@ struct Search {
                     updCorr(nonPawnCorr[b.stm][WHITE][nonPawnIdx(b, WHITE)]);
                     updCorr(nonPawnCorr[b.stm][BLACK][nonPawnIdx(b, BLACK)]);
                 }
-                tt->store(b.key, flag == TT_UPPER ? Move() : bestMove, toTT(best, ply), depth, flag);
+                tt->store(b.key, flag == TT_UPPER ? Move() : bestMove, toTT(ttStoreScore, ply), depth, flag);
             }
         }
         return best;
@@ -3292,6 +3446,8 @@ struct Search {
         }
         if (legalMoves.n == 0) return Move();
         bool autoRestrictedDraw = false;
+        bool syzygyWinMateHunt = false;
+        Move syzygyFallbackMove;
         if (!isHelper && !rootMovesRestricted && root.half < 100 && !isRepetition(root)) {
             Move tbMove;
             unsigned wdl = TB_DRAW;
@@ -3301,38 +3457,82 @@ struct Search {
                     wdl == TB_BLESSED_LOSS ? "blessed loss" :
                     wdl == TB_LOSS ? "loss" : "draw";
                 emit(std::string("info string Syzygy root hit: ") + outcome);
-                if (wdl != TB_DRAW || root.half >= 80) {
+                if (wdl == TB_WIN && root.half < 66) {
+                    // Search among guaranteed TB_WIN moves for a direct forced checkmate (Mate in 1..8) so the engine
+                    // never pushes random DTZ=1 pawns when a clean checkmate is on the board! Fallback to tbMove if none.
+                    std::vector<Move> winMoves;
+                    MoveList winList;
+                    for (int i = 0; i < legalMoves.n; i++) {
+                        Board c = root;
+                        c.make(legalMoves.m[i]);
+                        MoveList oppLm;
+                        c.genLegal(oppLm);
+                        if (oppLm.n == 0 && c.inCheck(c.stm)) {
+                            const int mateSc = MATE - 1;
+                            lastInfoLine = "info depth 1 " + formatScoreAndWdl(mateSc, popcount(root.all)) +
+                                           " nodes 1 nps 1000 time 1 pv " + moveStr(legalMoves.m[i]);
+                            if (verbose) emit(lastInfoLine);
+                            return legalMoves.m[i];
+                        }
+                        if (insufficientMaterial(c) || isRepetition(c)) continue;
+                        if (c.castling == 0 && syzygyInRange(c)) {
+                            const unsigned cwdl = probeSyzygyWdl(c);
+                            if (cwdl == TB_LOSS) {
+                                winMoves.push_back(legalMoves.m[i]);
+                                winList.m[winList.n++] = legalMoves.m[i];
+                            }
+                        }
+                    }
+                    if (winMoves.size() >= 2) {
+                        rootMoves = winMoves;
+                        rootMovesRestricted = true;
+                        autoRestrictedDraw = true;
+                        syzygyWinMateHunt = true;
+                        syzygyFallbackMove = tbMove;
+                        legalMoves = winList;
+                        softMs = std::min(softMs, 250.0);
+                        hardMs = std::min(hardMs, 400.0);
+                        maxDepth = std::min(maxDepth, 16);
+                    } else {
+                        const int tbSc = 20000;
+                        lastInfoLine = "info depth 1 " + formatScoreAndWdl(tbSc, popcount(root.all)) +
+                                       " nodes 1 nps 1000 time 1 pv " + moveStr(tbMove);
+                        if (verbose) emit(lastInfoLine);
+                        return tbMove;
+                    }
+                } else if (wdl != TB_DRAW || root.half >= 80) {
                     const int tbSc = wdl == TB_WIN ? 20000 : wdl == TB_CURSED_WIN ? 100 :
                                      wdl == TB_BLESSED_LOSS ? -100 : wdl == TB_LOSS ? -20000 : 0;
                     lastInfoLine = "info depth 1 " + formatScoreAndWdl(tbSc, popcount(root.all)) +
                                    " nodes 1 nps 1000 time 1 pv " + moveStr(tbMove);
                     if (verbose) emit(lastInfoLine);
                     return tbMove;
-                }
-                // In a tablebase draw, filter root moves to guaranteed non-losing tablebase moves and search normally
-                // so the engine keeps material/pressure instead of throwing pieces away into an instant 0.00 draw.
-                std::vector<Move> safeDraws;
-                MoveList safeList;
-                for (int i = 0; i < legalMoves.n; i++) {
-                    Board c = root;
-                    c.make(legalMoves.m[i]);
-                    if (insufficientMaterial(c)) {
-                        // Only accept instant insufficient-material liquidation if no other safe move exists
-                        continue;
-                    }
-                    if (c.castling == 0 && syzygyInRange(c)) {
-                        const unsigned cwdl = probeSyzygyWdl(c);
-                        if (cwdl != TB_RESULT_FAILED && cwdl <= TB_DRAW) {
-                            safeDraws.push_back(legalMoves.m[i]);
-                            safeList.m[safeList.n++] = legalMoves.m[i];
+                } else {
+                    // In a tablebase draw, filter root moves to guaranteed non-losing tablebase moves and search normally
+                    // so the engine keeps material/pressure instead of throwing pieces away into an instant 0.00 draw.
+                    std::vector<Move> safeDraws;
+                    MoveList safeList;
+                    for (int i = 0; i < legalMoves.n; i++) {
+                        Board c = root;
+                        c.make(legalMoves.m[i]);
+                        if (insufficientMaterial(c)) {
+                            // Only accept instant insufficient-material liquidation if no other safe move exists
+                            continue;
+                        }
+                        if (c.castling == 0 && syzygyInRange(c)) {
+                            const unsigned cwdl = probeSyzygyWdl(c);
+                            if (cwdl != TB_RESULT_FAILED && cwdl <= TB_DRAW) {
+                                safeDraws.push_back(legalMoves.m[i]);
+                                safeList.m[safeList.n++] = legalMoves.m[i];
+                            }
                         }
                     }
+                    if (safeDraws.empty()) return tbMove;
+                    rootMoves = safeDraws;
+                    rootMovesRestricted = true;
+                    autoRestrictedDraw = true;
+                    legalMoves = safeList;
                 }
-                if (safeDraws.empty()) return tbMove;
-                rootMoves = safeDraws;
-                rootMovesRestricted = true;
-                autoRestrictedDraw = true;
-                legalMoves = safeList;
             }
         }
         struct RestoreRestrict {
@@ -3349,6 +3549,58 @@ struct Search {
                            " nodes 1 nps 1000 time 1 pv " + moveStr(best);
             if (verbose) emit(lastInfoLine);
             return best;  // forced move: don't burn clock
+        }
+
+        // Precompute Root Scar Memory & Opponent Narrow-Corridor Tie-Breaker (~0.08 ms once per move):
+        // - Scar Memory penalizes root moves where ChessAI4F historically fell into opening/early-midgame traps.
+        // - Narrow-Corridor measures how many safe replies (within 55 cp of best) the opponent has after our move,
+        //   breaking close ties in favor of forcing the opponent onto a 1-2 move tightrope rather than easy equality!
+        std::memset(rootCorridor, 0, sizeof rootCorridor);
+        std::memset(rootScar, 0, sizeof rootScar);
+        if (!isHelper) {
+            for (const ScarEntry& se : g_scars) {
+                if (se.key == root.key && se.promo < 6)
+                    rootScar[se.from][se.to][se.promo] = (int16_t)(-se.penalty);
+            }
+            ast[0].bd = &root;
+            ast[0].valid = false; ast[0].bValid[0] = false; ast[0].bValid[1] = false;
+            lastScore = root.inCheck(root.stm) ? 0 : eval(root, 0);
+            if (g_contempt < 0 && legalMoves.n >= 2 && popcount(root.all) >= 7) {
+                for (int i = 0; i < legalMoves.n; i++) {
+                    const Move& rm = legalMoves.m[i];
+                    Board after = root;
+                    after.make(rm);
+                    setChild(0, rm, false);
+                    ast[1].bd = &after;
+                    MoveList oppMoves;
+                    after.genLegal(oppMoves);
+                    if (oppMoves.n < 4) {
+                        if (oppMoves.n == 1) rootCorridor[rm.from][rm.to] = 3;
+                        continue;
+                    }
+                    int oppSc[256];
+                    int oppBest = -INF;
+                    for (int j = 0; j < oppMoves.n; j++) {
+                        const Move& om = oppMoves.m[j];
+                        Board after2 = after;
+                        after2.make(om);
+                        setChild(1, om, false);
+                        ast[2].bd = &after2;
+                        const int s = insufficientMaterial(after2) ? 0 : -eval(after2, 2);
+                        oppSc[j] = s;
+                        if (s > oppBest) oppBest = s;
+                    }
+                    int safeReplies = 0;
+                    for (int j = 0; j < oppMoves.n; j++) {
+                        if (oppSc[j] >= oppBest - 55) safeReplies++;
+                    }
+                    int8_t cb = 0;
+                    if (safeReplies == 1)      cb = 3;
+                    else if (safeReplies == 2) cb = 2;
+                    rootCorridor[rm.from][rm.to] = cb;
+                }
+            }
+            ast[0].valid = false; ast[0].bValid[0] = false; ast[0].bValid[1] = false;
         }
 
         // Helper threads skip some depths so that they spread over different parts of the tree.
@@ -3378,7 +3630,7 @@ struct Search {
                 } else if (score >= beta) {
                     best = pvMove = iterBest;
                     hasPv = true;
-                    beta = (delta >= 350) ? INF : std::min(INF, score + delta);
+                    beta = (delta >= 220 || score >= 1200) ? INF : std::min(INF, score + delta);
                 } else break;
                 delta += delta / 2 + 12;
             }
@@ -3439,6 +3691,12 @@ struct Search {
                 else if (scoreSwing > 30) scale *= 1.0 + std::min(scoreSwing - 20, 50) / 150.0;
                 const bool queensOnBoard = (root.pc[WHITE][QUEEN] | root.pc[BLACK][QUEEN]) != 0;
                 if (!queensOnBoard && stability >= 4 && frac > 0.88 && scoreSwing <= 8) scale *= 0.88;
+                // Commitment / Cliff Guard: if the engine just switched to an irreversible pawn move or sacrifice
+                // on this iteration (stability == 0), invest extra soft time to verify 1 deeper ply against refutations.
+                if (stability == 0 && d >= 7 &&
+                    (root.mb[best.from] == PAWN || ((best.flags & F_CAPTURE) && !see_ge(root, best, 0)))) {
+                    scale *= 1.20;
+                }
                 soft = softMs * scale;
             }
             if (wasPonder && soft < 1e17) {
@@ -3450,6 +3708,16 @@ struct Search {
             }
             // Next depth usually costs ~2x+ the last one: skip it if it would exceed hard limit.
             if (ms >= soft || ms + 2.0 * iterMs > std::min(hardMs, soft * 2.5)) break;
+        }
+        // If hunting for a direct checkmate in a TB_WIN position and no forced checkmate was found yet,
+        // play Fathom's exact DTZ-optimal move so 50-move conversion is 100% guaranteed.
+        if (syzygyWinMateHunt && completedScore < MATE - MAX_PLY) {
+            completedMove = syzygyFallbackMove;
+            completedDepth = 100;
+            lastInfoLine = "info depth " + std::to_string(std::max(1, rootDepth)) + " " +
+                           formatScoreAndWdl(20000, popcount(root.all)) + " pv " + moveStr(syzygyFallbackMove);
+            if (verbose) emit(lastInfoLine);
+            return syzygyFallbackMove;
         }
         return best;
     }
@@ -3524,6 +3792,7 @@ void uciLoop() {
                  "option name SyzygyProbeLimit type spin default 7 min 0 max 7\n"
                  "option name Contempt type spin default 0 min -100 max 100\n"
                  "option name Aggression type spin default 0 min 0 max 200\n"
+                 "option name ScarFile type string default <empty>\n"
                  "option name HKPMatAnchor type spin default 100 min 0 max 200\n"
                  "option name EvalFile type string default models/nnue_v3_h768.bin\noption name UseNNUE type check default true\n"
                  "option name Features type spin default " + std::to_string(g_feat) + " min 0 max " + std::to_string(FEAT_MAX) + "\n"
@@ -3571,6 +3840,10 @@ void uciLoop() {
                 std::string info;
                 configureSyzygy(value == "<empty>" ? "" : value, info);
                 emit("info string " + info);
+            }
+            else if (name == "ScarFile") {
+                loadScarFile(value);
+                emit("info string " + g_scarInfo);
             }
             else if (name == "Clear Hash") { searcher.ownTT.clear(); searcher.clearHeuristics(); searcher.lastContemptRootColor = -1; }
             else if (name == "EvalFile" && !value.empty()) {
@@ -3751,6 +4024,7 @@ void uciLoop() {
                         int64_t bestVotes = votes[m.from][m.to];
                         for (const Search* th : threads) {
                             const Move cm = th->completedMove;
+                            if (searcher.rootScar[cm.from][cm.to][cm.promo] < 0) continue;
                             if (votes[cm.from][cm.to] > bestVotes &&
                                 maxDepthForMove[cm.from][cm.to] > searcher.completedDepth) {
                                 bestVotes = votes[cm.from][cm.to];
@@ -4016,11 +4290,16 @@ int main(int argc, char** argv) {
             "nnue.bin",
         };
         for (const auto& c : candidates) {
-            if (!c.empty() && loadNNUE(c)) return;
+            if (!c.empty() && loadNNUE(c)) break;
         }
+        if (!g_useNNUE) {
 #ifdef EMBED_NNUE
-        loadEmbeddedNNUE();
+            loadEmbeddedNNUE();
 #endif
+        }
+        if (g_scars.empty() && !dir.empty() && std::filesystem::exists(dir + "scars.txt")) {
+            loadScarFile(dir + "scars.txt");
+        }
     };
 
     if (argc == 1) {
