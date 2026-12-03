@@ -3341,8 +3341,10 @@ struct Search {
         Move best = legalMoves.m[0];  // fallback if we run out of time at depth 1
         iterBest = best;
         if (!isHelper && legalMoves.n == 1 && softMs < 1e17) {
-            const int onlySc = eval(root, 0);
-            lastInfoLine = "info depth 1 " + formatScoreAndWdl(onlySc, popcount(root.all)) +
+            Board after = root;
+            after.make(best);
+            const int onlySc = insufficientMaterial(after) ? 0 : -eval(after, 1);
+            lastInfoLine = "info depth 1 " + formatScoreAndWdl(onlySc, popcount(after.all)) +
                            " nodes 1 nps 1000 time 1 pv " + moveStr(best);
             if (verbose) emit(lastInfoLine);
             return best;  // forced move: don't burn clock
