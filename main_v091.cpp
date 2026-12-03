@@ -2143,6 +2143,34 @@ std::atomic<bool> g_stop{false};       // set by the UCI thread to interrupt a r
 std::atomic<bool> g_pondering{false};  // true while searching in UCI "go ponder" mode before "ponderhit"/"stop"
 std::atomic<int64_t> g_ponderHitNs{0}; // steady_clock timestamp (ns) when "ponderhit" started our real clock
 bool g_uciPonderOpt = false;
+bool g_showWdl = true;
+
+// Format UCI score token ("cp X" / "mate M") and optional "wdl W D L" (permille) when UCI_ShowWDL is enabled.
+inline std::string formatScoreAndWdl(int sc, int pieceCount) {
+    std::string out;
+    if (std::abs(sc) >= MATE - MAX_PLY) {
+        const int mateMoves = sc > 0 ? (MATE - sc + 1) / 2 : -(MATE + sc) / 2;
+        out = "score mate " + std::to_string(mateMoves);
+        if (g_showWdl)
+            out += (sc > 0) ? " wdl 1000 0 0" : " wdl 0 0 1000";
+        return out;
+    }
+    const int cp = std::max(-20000, std::min(20000, sc));
+    out = "score cp " + std::to_string(cp);
+    if (g_showWdl) {
+        const int m = std::max(8, std::min(32, pieceCount));
+        const double x = static_cast<double>(m) / 32.0;
+        const double a = 150.0 + 70.0 * x;
+        const double b = 75.0 + 35.0 * x;
+        int w = static_cast<int>(std::llround(1000.0 / (1.0 + std::exp((a - cp) / b))));
+        int l = static_cast<int>(std::llround(1000.0 / (1.0 + std::exp((a + cp) / b))));
+        w = std::max(0, std::min(1000, w));
+        l = std::max(0, std::min(1000 - w, l));
+        const int d = 1000 - w - l;
+        out += " wdl " + std::to_string(w) + " " + std::to_string(d) + " " + std::to_string(l);
+    }
+    return out;
+}
 
 static inline int64_t nowSteadyNs() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -3275,7 +3303,7 @@ struct Search {
                 if (wdl != TB_DRAW || root.half >= 80) {
                     const int tbSc = wdl == TB_WIN ? 20000 : wdl == TB_CURSED_WIN ? 100 :
                                      wdl == TB_BLESSED_LOSS ? -100 : wdl == TB_LOSS ? -20000 : 0;
-                    lastInfoLine = "info depth 1 score cp " + std::to_string(tbSc) +
+                    lastInfoLine = "info depth 1 " + formatScoreAndWdl(tbSc, popcount(root.all)) +
                                    " nodes 1 nps 1000 time 1 pv " + moveStr(tbMove);
                     if (verbose) emit(lastInfoLine);
                     return tbMove;
@@ -3314,7 +3342,7 @@ struct Search {
         iterBest = best;
         if (!isHelper && legalMoves.n == 1 && softMs < 1e17) {
             const int onlySc = eval(root, 0);
-            lastInfoLine = "info depth 1 score cp " + std::to_string(std::max(-20000, std::min(20000, onlySc))) +
+            lastInfoLine = "info depth 1 " + formatScoreAndWdl(onlySc, popcount(root.all)) +
                            " nodes 1 nps 1000 time 1 pv " + moveStr(best);
             if (verbose) emit(lastInfoLine);
             return best;  // forced move: don't burn clock
@@ -3359,12 +3387,8 @@ struct Search {
                     const U64 totalNodes = nodes + g_helperNodes.load(std::memory_order_relaxed);
                     const int scOut = rootBest > alpha ? rootBest : prevScore;
                     std::ostringstream os;
-                    os << "info depth " << d << " score ";
-                    if (std::abs(scOut) >= MATE - MAX_PLY)
-                        os << "mate " << (scOut > 0 ? (MATE - scOut + 1) / 2 : -(MATE + scOut) / 2);
-                    else
-                        os << "cp " << std::max(-20000, std::min(20000, scOut));
-                    os << " nodes " << totalNodes << " nps " << (U64)(totalNodes * 1000.0 / std::max(ms, 1.0))
+                    os << "info depth " << d << " " << formatScoreAndWdl(scOut, popcount(root.all))
+                       << " nodes " << totalNodes << " nps " << (U64)(totalNodes * 1000.0 / std::max(ms, 1.0))
                        << " time " << (long long)ms << " pv " << moveStr(best);
                     lastInfoLine = os.str();
                     emit(lastInfoLine);
@@ -3387,12 +3411,8 @@ struct Search {
             if (verbose) {
                 std::ostringstream os;
                 const U64 totalNodes = nodes + g_helperNodes.load(std::memory_order_relaxed);
-                os << "info depth " << d << " score ";
-                if (std::abs(score) >= MATE - MAX_PLY)
-                    os << "mate " << (score > 0 ? (MATE - score + 1) / 2 : -(MATE + score) / 2);
-                else  // in-tree tablebase wins/losses sit just below the mate range: show them as +-20000
-                    os << "cp " << std::max(-20000, std::min(20000, score));
-                os << " nodes " << totalNodes << " nps " << (U64)(totalNodes * 1000.0 / std::max(ms, 1.0))
+                os << "info depth " << d << " " << formatScoreAndWdl(score, popcount(root.all))
+                   << " nodes " << totalNodes << " nps " << (U64)(totalNodes * 1000.0 / std::max(ms, 1.0))
                    << " time " << (long long)ms << " pv " << pvString(best);
                 lastInfoLine = os.str();
                 emit(lastInfoLine);
@@ -3494,6 +3514,7 @@ void uciLoop() {
             emit("id name BitChess 0.9.5\nid author you\noption name Hash type spin default 32 min 1 max 32768\n"
                  "option name Threads type spin default 1 min 1 max 64\n"
                  "option name Ponder type check default false\n"
+                 "option name UCI_ShowWDL type check default true\n"
                  "option name Move Overhead type spin default 10 min 0 max 5000\n"
                  "option name Clear Hash type button\n"
                  "option name SyzygyPath type string default <empty>\n"
@@ -3555,6 +3576,8 @@ void uciLoop() {
                 emit("info string " + g_nnueInfo);
             } else if (name == "Ponder") {
                 g_uciPonderOpt = (value == "true");
+            } else if (name == "UCI_ShowWDL") {
+                g_showWdl = (value == "true");
             } else if (name == "UseNNUE") {
                 g_useNNUE = (value == "true") &&
                     (g_nnue.h > 0 || g_bucketedNNUE.h > 0 || g_useNNUE768 || g_useHKP64);
@@ -3708,7 +3731,7 @@ void uciLoop() {
                         const int sc = mateThread->completedScore;
                         const int mateMoves = sc > 0 ? (MATE - sc + 1) / 2 : -(MATE + sc) / 2;
                         searcher.lastInfoLine = "info depth " + std::to_string(mateThread->completedDepth) +
-                                                " score mate " + std::to_string(mateMoves) +
+                                                " " + formatScoreAndWdl(sc, popcount(root.all)) +
                                                 " pv " + moveStr(m);
                         emit(searcher.lastInfoLine);
                     } else if (threads.size() > 1) {
