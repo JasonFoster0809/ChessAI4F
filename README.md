@@ -39,6 +39,15 @@ setoption name EvalFile value models/nnue_full_h512.bin
 setoption name UseNNUE value true
 ```
 
+For an equal-weight ensemble of two `LCNNUE01` networks, set `EvalFile` and `EvalFile2`. The engine averages their centipawn evaluations at each search node; this costs extra evaluation time and is disabled by default.
+
+```text
+setoption name EvalFile value path/to/nnue_h768.bin
+setoption name EvalFile2 value path/to/nnue_h512.bin
+```
+
+Clear the second network with `setoption name EvalFile2 value <empty>`.
+
 For the command-line evaluator in PowerShell:
 
 ```powershell

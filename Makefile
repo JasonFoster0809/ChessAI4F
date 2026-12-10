@@ -1,6 +1,6 @@
 CXX ?= g++
 CC ?= gcc
-CXXFLAGS ?= -std=c++17 -O3 -mpopcnt -pthread
+CXXFLAGS ?= -std=c++17 -O3 -march=native -flto -mpopcnt -pthread
 CFLAGS ?= -O2
 LDFLAGS ?=
 EMBED_NNUE ?= 1
