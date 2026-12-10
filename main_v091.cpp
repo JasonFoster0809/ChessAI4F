@@ -4152,7 +4152,7 @@ void uciLoop() {
                     const bool healthyClock = (safeTime > 15000.0);
                     const bool longIncGame = (safeTime > 30000.0 && inc >= 1000.0);
                     const double movesLeft = movestogo > 0 ? movestogo + 1.0 :
-                        longIncGame  ? (pieces >= 24 ? 25.0 : pieces >= 14 ? 21.0 : 16.0) :
+                        longIncGame  ? (pieces >= 24 ? 34.0 : pieces >= 14 ? 28.0 : 22.0) :
                         healthyClock ? (pieces >= 24 ? 20.0 : pieces >= 14 ? 16.0 : 13.0)
                                      : (pieces >= 24 ? 26.0 : pieces >= 14 ? 21.0 : 17.0);
                     const double opt = safeTime / movesLeft + inc;
