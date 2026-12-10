@@ -281,6 +281,9 @@ struct BucketedNNUE {
 };
 BucketedNNUE g_bucketedNNUE;
 bool g_useBucketedNNUE = false;
+BucketedNNUE g_bucketedNNUE2;
+bool g_useBucketedNNUE2 = false;
+std::string g_nnueInfo2 = "NNUE2 not loaded (single-network evaluation)";
 struct NNUE768 {
     int h = 512, l1 = 32, l2 = 32, qa = NN_QA, qb = 64, scale = 400;
     std::vector<int16_t> ftW, ftB;
@@ -1366,7 +1369,7 @@ bool loadHKP64NNUE(const std::string& path) {
     return true;
 }
 
-bool loadBucketedNNUEStream(std::istream& f, std::streamoff fileSize, const std::string& label) {
+bool loadBucketedNNUEStream(std::istream& f, std::streamoff fileSize, BucketedNNUE& loaded) {
     char magic[8];
     int32_t hdr[6];
     f.read(magic, sizeof magic);
@@ -1430,7 +1433,13 @@ bool loadBucketedNNUEStream(std::istream& f, std::streamoff fileSize, const std:
         if (maxOw > 128 || (int64_t)n.qa * n.qa * sumAbs > INT32_MAX) n.simdOutSafe = false;
     }
 
-    g_bucketedNNUE = std::move(n);
+    loaded = std::move(n);
+    g_nnueError.clear();
+    return true;
+}
+
+void activateBucketedNNUE(BucketedNNUE&& loaded, const std::string& label) {
+    g_bucketedNNUE = std::move(loaded);
     g_nnue = NNUE();
     g_hkp64 = HKP64NNUE();
     g_useBucketedNNUE = true;
@@ -1438,9 +1447,9 @@ bool loadBucketedNNUEStream(std::istream& f, std::streamoff fileSize, const std:
     g_useHKP64 = false;
     g_useNNUE = true;
     g_nnGen++;
-    g_nnueInfo = "NNUE loaded: " + label + " (king buckets 8, hidden " + std::to_string(h) + ")";
+    g_nnueInfo = "NNUE loaded: " + label + " (king buckets 8, hidden " +
+                 std::to_string(g_bucketedNNUE.h) + ")";
     g_nnueError.clear();
-    return true;
 }
 
 bool loadBucketedNNUE(const std::string& path) {
@@ -1448,7 +1457,10 @@ bool loadBucketedNNUE(const std::string& path) {
     if (!f) { g_nnueError = "cannot open file"; return false; }
     const std::streamoff fileSize = f.tellg();
     f.seekg(0, std::ios::beg);
-    return loadBucketedNNUEStream(f, fileSize, path);
+    BucketedNNUE loaded;
+    if (!loadBucketedNNUEStream(f, fileSize, loaded)) return false;
+    activateBucketedNNUE(std::move(loaded), path);
+    return true;
 }
 
 #ifdef EMBED_NNUE
@@ -1489,8 +1501,10 @@ bool loadEmbeddedNNUE() {
     if (end <= begin) { g_nnueError = "empty embedded NNUE"; return false; }
     MemBuf mb(begin, end);
     std::istream is(&mb);
-    return loadBucketedNNUEStream(is, static_cast<std::streamoff>(end - begin),
-                                  "embedded (models/nnue_v3_h768.bin)");
+    BucketedNNUE loaded;
+    if (!loadBucketedNNUEStream(is, static_cast<std::streamoff>(end - begin), loaded)) return false;
+    activateBucketedNNUE(std::move(loaded), "embedded (models/nnue_v3_h768.bin)");
+    return true;
 }
 #endif
 
@@ -1501,6 +1515,10 @@ bool loadNNUE(const std::string& path) {
         if (!probe) { g_nnueError = "cannot open file"; return false; }
         char magic[8] = {};
         probe.read(magic, sizeof magic);
+        if (g_useBucketedNNUE2 && std::memcmp(magic, "LCNNUE01", sizeof magic) != 0) {
+            g_nnueError = "EvalFile2 requires the primary EvalFile to use LCNNUE01";
+            return false;
+        }
         if (probe.gcount() == (std::streamsize)sizeof magic) {
             if (std::memcmp(magic, "LCNNUE01", sizeof magic) == 0)
                 return loadBucketedNNUE(path);
@@ -1555,6 +1573,47 @@ bool loadNNUE(const std::string& path) {
     g_nnGen++;
     g_nnueInfo = "NNUE loaded: " + path + " (hidden " + std::to_string(g_nnue.h) + ", " +
                  (g_nnue.version == 2 ? "SCReLU" : "CReLU") + ")";
+    return true;
+}
+
+bool loadSecondNNUE(const std::string& path) {
+    auto disable = [&]() {
+        g_bucketedNNUE2 = BucketedNNUE();
+        g_useBucketedNNUE2 = false;
+        g_nnGen++;
+    };
+    if (path.empty() || path == "<empty>") {
+        disable();
+        g_nnueInfo2 = "NNUE2 disabled (single-network evaluation)";
+        g_nnueError.clear();
+        return true;
+    }
+    if (!g_useBucketedNNUE) {
+        disable();
+        g_nnueError = "EvalFile2 requires a primary LCNNUE01 network";
+        return false;
+    }
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) {
+        disable();
+        g_nnueError = "cannot open file";
+        return false;
+    }
+    const std::streamoff fileSize = f.tellg();
+    f.seekg(0, std::ios::beg);
+    BucketedNNUE loaded;
+    if (!loadBucketedNNUEStream(f, fileSize, loaded)) {
+        const std::string error = g_nnueError;
+        disable();
+        g_nnueError = error;
+        return false;
+    }
+    g_bucketedNNUE2 = std::move(loaded);
+    g_useBucketedNNUE2 = true;
+    g_nnGen++;
+    g_nnueInfo2 = "NNUE2 loaded: " + path + " (king buckets 8, hidden " +
+                  std::to_string(g_bucketedNNUE2.h) + ")";
+    g_nnueError.clear();
     return true;
 }
 
@@ -1795,8 +1854,8 @@ inline int hkp64OutAVX2(const int16_t* __restrict us, const int16_t* __restrict 
 }
 #endif
 
-inline int bucketedOut(const int16_t* __restrict us, const int16_t* __restrict them, const Board& b) {
-    const BucketedNNUE& n = g_bucketedNNUE;
+inline int bucketedOut(const int16_t* __restrict us, const int16_t* __restrict them,
+                       const Board& b, const BucketedNNUE& n) {
     const int h = n.h;
     const int pieceCount = popcount(b.all);
     const int outputBucket = std::min(NN_OUTPUT_BUCKETS - 1, std::max(0, (pieceCount - 2) / 4));
@@ -1820,14 +1879,13 @@ inline int bucketedOut(const int16_t* __restrict us, const int16_t* __restrict t
     return (int)(value * n.scale / ((int64_t)n.qa * n.qb));
 }
 
-int bucketedNNUEEval(const Board& b) {
+int bucketedNNUEEval(const Board& b, const BucketedNNUE& n) {
     static constexpr int kingBucketTable[32] = {
         0, 1, 2, 3, 4, 4, 5, 5,
         6, 6, 7, 7, 6, 6, 7, 7,
         6, 6, 7, 7, 6, 6, 7, 7,
         6, 6, 7, 7, 6, 6, 7, 7
     };
-    const BucketedNNUE& n = g_bucketedNNUE;
     const int h = n.h;
     alignas(64) int32_t acc[2 * NN_MAXH];
     for (int persp = 0; persp < 2; persp++)
@@ -1868,6 +1926,10 @@ int bucketedNNUEEval(const Board& b) {
     }
     const int64_t value = sum / n.qa + n.outBias[outputBucket];
     return (int)(value * n.scale / ((int64_t)n.qa * n.qb));
+}
+
+inline int averageNNUE(int first, int second) {
+    return (int)(((int64_t)first + second) / 2);
 }
 
 int nnue768Eval(const Board& b) {
@@ -1991,9 +2053,9 @@ void accCopyAndApply(const Acc& src, Acc& dst, const Board& par, const Move& m) 
     }
 }
 
-void bucketedCopyAndApplyPersp(const int16_t* __restrict s, int16_t* __restrict d,
+void bucketedCopyAndApplyPersp(const BucketedNNUE& n, const int16_t* __restrict s, int16_t* __restrict d,
                                const Board& par, const Move& m, int bucket, bool mirror, int persp) {
-    const int h = g_bucketedNNUE.h, us = par.stm, them = us ^ 1, p = par.mb[m.from];
+    const int h = n.h, us = par.stm, them = us ^ 1, p = par.mb[m.from];
     int addP[2], addS[2], addSide[2], subP[2], subS[2], subSide[2], na = 0, ns = 0;
     auto add = [&](int c, int pt, int sq) { addSide[na] = c; addP[na] = pt; addS[na] = sq; na++; };
     auto sub = [&](int c, int pt, int sq) { subSide[ns] = c; subP[ns] = pt; subS[ns] = sq; ns++; };
@@ -2005,7 +2067,7 @@ void bucketedCopyAndApplyPersp(const int16_t* __restrict s, int16_t* __restrict 
         if (m.to > m.from) { sub(us, ROOK, m.to + 1); add(us, ROOK, m.to - 1); }
         else               { sub(us, ROOK, m.to - 2); add(us, ROOK, m.to + 1); }
     }
-    const int16_t* w1 = g_bucketedNNUE.w1.data();
+    const int16_t* w1 = n.w1.data();
     const int16_t *ar[2] = {nullptr, nullptr}, *sr[2] = {nullptr, nullptr};
     for (int k = 0; k < na; k++) ar[k] = w1 + bucketedIdx(bucket, mirror, addSide[k], addP[k], addS[k], persp) * h;
     for (int k = 0; k < ns; k++) sr[k] = w1 + bucketedIdx(bucket, mirror, subSide[k], subP[k], subS[k], persp) * h;
@@ -2125,7 +2187,12 @@ void hkpCopyAndApplyPersp(const int16_t* __restrict s, int16_t* __restrict d,
 int nnueEvalFull(const Board& b) {
     if (g_useHKP64) return hkp64EvalFull(b);
     if (g_useNNUE768) return nnue768Eval(b);
-    if (g_useBucketedNNUE) return bucketedNNUEEval(b);
+    if (g_useBucketedNNUE) {
+        const int primary = bucketedNNUEEval(b, g_bucketedNNUE);
+        return g_useBucketedNNUE2
+            ? averageNNUE(primary, bucketedNNUEEval(b, g_bucketedNNUE2))
+            : primary;
+    }
     Acc t;
     accRefresh(t, b);
     return nnueOut(t.v[b.stm], t.v[b.stm ^ 1]);
@@ -2156,7 +2223,9 @@ inline std::string formatScoreAndWdl(int sc, int pieceCount) {
             out += (sc > 0) ? " wdl 1000 0 0" : " wdl 0 0 1000";
         return out;
     }
-    const int cp = std::max(-20000, std::min(20000, sc));
+    // Normalize internal SCALE=400 centipawns (~1.72x inflated) to modern Stockfish UCI display scale (~1.00 = +100 cp).
+    const int rawCp = std::max(-20000, std::min(20000, sc));
+    const int cp = (rawCp * 58) / 100;
     out = "score cp " + std::to_string(cp);
     if (g_showWdl) {
         const int m = std::max(8, std::min(32, pieceCount));
@@ -2187,7 +2256,7 @@ struct TTEntry {  // decoded view of a slot
     Move move;
     int16_t score = 0;
     int8_t depth = 0;
-    uint8_t gf = 0;  // (generation << 2) | flag
+    uint8_t gf = 0;  // bit 7: ttPv | bits 2..6: generation (1..31) | bits 0..1: flag
 };
 inline int toTT(int score, int ply) {  // mate scores are stored relative to the node
     if (score >= MATE - MAX_PLY) return score + ply;
@@ -2205,7 +2274,7 @@ struct TT {
     static_assert(sizeof(Cluster) == 64, "TT Cluster must fit one 64-byte cache line");
     Cluster* t = nullptr;
     size_t n = 0;
-    std::atomic<uint8_t> gen{1};  // 1..63 so a valid packed entry always has gf >= 4 (d != 0)
+    std::atomic<uint8_t> gen{1};  // 1..31 so a valid packed entry always has gf >= 4 (d != 0)
     TT() = default;
     TT(const TT&) = delete;
     TT& operator=(const TT&) = delete;
@@ -2240,7 +2309,7 @@ struct TT {
     }
     void newSearch() {
         uint8_t g = gen.load(std::memory_order_relaxed);
-        gen.store((uint8_t)((g % 63) + 1), std::memory_order_relaxed);
+        gen.store((uint8_t)((g % 31) + 1), std::memory_order_relaxed);
     }
     void prefetch(U64 key) const { __builtin_prefetch(&t[idx(key)]); }
     bool probe(U64 key, TTEntry& out) const {
@@ -2254,7 +2323,7 @@ struct TT {
         }
         return false;
     }
-    void store(U64 key, const Move& m, int score, int depth, int flag) {
+    void store(U64 key, const Move& m, int score, int depth, int flag, bool isPv = false) {
         Cluster& cl = t[idx(key)];
         const uint8_t g = gen.load(std::memory_order_relaxed);
         int victim = 0, worstVal = INT32_MAX;
@@ -2265,16 +2334,17 @@ struct TT {
             if (od == 0) { victim = k; victimOd = 0; same = false; break; }
             if ((ox ^ od) == key) { victim = k; victimOd = od; same = true; break; }
             const TTEntry old = unpack(od);
-            const int age = (63 + (int)g - (int)(old.gf >> 2)) % 63;
+            const int age = (31 + (int)g - (int)((old.gf >> 2) & 31)) % 31;
             const int val = (int)old.depth - 4 * age + ((old.gf & 3) == TT_EXACT ? 2 : 0);
             if (val < worstVal) { worstVal = val; victim = k; victimOd = od; }
         }
         const TTEntry old = unpack(victimOd);
-        if (same && flag != TT_EXACT && (old.gf >> 2) == g && depth + 2 < old.depth) return;
+        if (same && flag != TT_EXACT && ((old.gf >> 2) & 31) == g && depth + 2 < old.depth) return;
         TTEntry e;
         e.move = (m.from != m.to || !same) ? m : old.move;
         e.score = (int16_t)score; e.depth = (int8_t)std::min(depth, 100);
-        e.gf = (uint8_t)((g << 2) | flag);
+        const bool keepPv = isPv || (same && (old.gf & 0x80) != 0);
+        e.gf = (uint8_t)((keepPv ? 0x80 : 0) | (g << 2) | flag);
         const U64 nd = pack(e);
         cl.s[victim].d.store(nd, std::memory_order_relaxed);
         cl.s[victim].x.store(key ^ nd, std::memory_order_relaxed);
@@ -2301,9 +2371,11 @@ inline bool isQuiet(const Move& m) { return !(m.flags & (F_CAPTURE | F_EP)) && !
 // 65536 = static-eval correction history (indexed by pawn structure)
 // 131072 = use a compatible TT score instead of the static eval in RFP / null move / futility
 // 262144 = ProbCut (non-PV, depth >= 5)
+// 524288 = compare the primary and strongest alternative root moves one ply deeper when ahead
 // (16384 = x-ray penalties is ignored while the NNUE is in use; set FEATURES=2047 to get the exact v08 search back.)
 constexpr int FEAT_DEFAULT = 460799;
 constexpr int FEAT_MAX = 1048575;
+constexpr int FEAT_ROOT_VERIFY = 524288;
 int g_feat = FEAT_DEFAULT;
 int g_contempt = 0;
 int g_aggression = 0;  // Mikhail Tal king-attacking personality (0 = neutral, 100 = Tal, up to 200)
@@ -2375,8 +2447,11 @@ std::atomic<U64> g_helperNodes{0};
 struct Search {
     U64 nodes = 0, nodeLimit = ~0ULL;
     bool stopped = false, verbose = true, isHelper = false;
+    bool rootVerification = false, rootVerified = false;
     bool rootMovesRestricted = false;
     std::vector<Move> rootMoves;
+    struct RootMoveScore { Move move; int score; };
+    std::vector<RootMoveScore> rootMoveScores, completedRootScores;
     int rootColor = WHITE;
     int helperId = 0;
     std::chrono::steady_clock::time_point t0;
@@ -2422,12 +2497,15 @@ struct Search {
     Move iterBest, pvMove;
     struct AccNode {
         Acc acc;
+        Acc acc2;
         const Board* bd = nullptr;
         Move mv;
         bool isNull = false, valid = false;
         uint32_t gen = 0;
         bool bValid[2] = {false, false};
         uint32_t bGen[2] = {0, 0};
+        bool b2Valid[2] = {false, false};
+        uint32_t b2Gen[2] = {0, 0};
     };
     AccNode ast[MAX_PLY + 8];  // lazily-built accumulator per ply
     struct FinnyEntry {
@@ -2436,6 +2514,7 @@ struct Search {
         uint32_t gen = 0;
     };
     FinnyEntry finny[2][2][NN_BUCKETS];
+    FinnyEntry finny2[2][2][NN_BUCKETS];
     struct HKPFinnyEntry {
         alignas(64) int16_t v[256];
         U64 pc[2][5] = {};
@@ -2484,10 +2563,10 @@ struct Search {
         }
         n.valid = true; n.gen = g_nnGen;
     }
-    void finnyRefreshPersp(int16_t* __restrict dst, const Board& b, int bucket, bool mirror, int persp) {
-        const BucketedNNUE& n = g_bucketedNNUE;
+    void finnyRefreshPersp(FinnyEntry (&cache)[2][2][NN_BUCKETS], const BucketedNNUE& n,
+                           int16_t* __restrict dst, const Board& b, int bucket, bool mirror, int persp) {
         const int h = n.h;
-        FinnyEntry& fe = finny[persp][mirror ? 1 : 0][bucket];
+        FinnyEntry& fe = cache[persp][mirror ? 1 : 0][bucket];
         if (fe.gen != g_nnGen) {
             std::memcpy(fe.v, n.b1.data(), (size_t)h * sizeof(int16_t));
             std::memset(fe.pc, 0, sizeof fe.pc);
@@ -2525,9 +2604,12 @@ struct Search {
         std::memcpy(dst, fe.v, (size_t)h * sizeof(int16_t));
     }
 
-    void ensureBucketedPersp(int ply, const Board& b, int persp) {
+    void ensureBucketedPersp(int ply, const Board& b, int persp, const BucketedNNUE& net,
+                             FinnyEntry (&cache)[2][2][NN_BUCKETS], bool second) {
         AccNode& target = ast[ply];
-        if (target.bValid[persp] && target.bGen[persp] == g_nnGen) return;
+        bool& targetValid = second ? target.b2Valid[persp] : target.bValid[persp];
+        uint32_t& targetGen = second ? target.b2Gen[persp] : target.bGen[persp];
+        if (targetValid && targetGen == g_nnGen) return;
         int bucket; bool mirror;
         kingBucketInfo(b, persp, bucket, mirror);
         int start = ply;
@@ -2539,24 +2621,35 @@ struct Search {
                 if (pBucket != bucket || pMirror != mirror) break;
             }
             start--;
-            if (ast[start].bValid[persp] && ast[start].bGen[persp] == g_nnGen) break;
+            const bool valid = second ? ast[start].b2Valid[persp] : ast[start].bValid[persp];
+            const uint32_t gen = second ? ast[start].b2Gen[persp] : ast[start].bGen[persp];
+            if (valid && gen == g_nnGen) break;
         }
-        if (!(ast[start].bValid[persp] && ast[start].bGen[persp] == g_nnGen)) {
+        const bool startValid = second ? ast[start].b2Valid[persp] : ast[start].bValid[persp];
+        const uint32_t startGen = second ? ast[start].b2Gen[persp] : ast[start].bGen[persp];
+        if (!(startValid && startGen == g_nnGen)) {
             const Board& sb = (start == ply) ? b : *ast[start].bd;
-            finnyRefreshPersp(ast[start].acc.v[persp], sb, bucket, mirror, persp);
-            ast[start].bValid[persp] = true;
-            ast[start].bGen[persp] = g_nnGen;
+            Acc& startAcc = second ? ast[start].acc2 : ast[start].acc;
+            finnyRefreshPersp(cache, net, startAcc.v[persp], sb, bucket, mirror, persp);
+            bool& valid = second ? ast[start].b2Valid[persp] : ast[start].bValid[persp];
+            uint32_t& gen = second ? ast[start].b2Gen[persp] : ast[start].bGen[persp];
+            valid = true;
+            gen = g_nnGen;
         }
-        const size_t bytes = (size_t)g_bucketedNNUE.h * sizeof(int16_t);
+        const size_t bytes = (size_t)net.h * sizeof(int16_t);
         for (int k = start + 1; k <= ply; k++) {
+            Acc& childAcc = second ? ast[k].acc2 : ast[k].acc;
+            Acc& parentAcc = second ? ast[k - 1].acc2 : ast[k - 1].acc;
             if (ast[k].isNull) {
-                std::memcpy(ast[k].acc.v[persp], ast[k - 1].acc.v[persp], bytes);
+                std::memcpy(childAcc.v[persp], parentAcc.v[persp], bytes);
             } else {
-                bucketedCopyAndApplyPersp(ast[k - 1].acc.v[persp], ast[k].acc.v[persp],
+                bucketedCopyAndApplyPersp(net, parentAcc.v[persp], childAcc.v[persp],
                                           *ast[k - 1].bd, ast[k].mv, bucket, mirror, persp);
             }
-            ast[k].bValid[persp] = true;
-            ast[k].bGen[persp] = g_nnGen;
+            bool& valid = second ? ast[k].b2Valid[persp] : ast[k].bValid[persp];
+            uint32_t& gen = second ? ast[k].b2Gen[persp] : ast[k].bGen[persp];
+            valid = true;
+            gen = g_nnGen;
         }
     }
 
@@ -2653,9 +2746,19 @@ struct Search {
         } else if (g_useNNUE768 || (g_useBucketedNNUE && !g_bucketedNNUE.int16Safe)) {
             nnueScore = nnueEvalFull(b);
         } else if (g_useBucketedNNUE) {
-            ensureBucketedPersp(ply, b, WHITE);
-            ensureBucketedPersp(ply, b, BLACK);
-            nnueScore = bucketedOut(ast[ply].acc.v[b.stm], ast[ply].acc.v[b.stm ^ 1], b);
+            ensureBucketedPersp(ply, b, WHITE, g_bucketedNNUE, finny, false);
+            ensureBucketedPersp(ply, b, BLACK, g_bucketedNNUE, finny, false);
+            const int primary = bucketedOut(ast[ply].acc.v[b.stm],
+                                            ast[ply].acc.v[b.stm ^ 1], b, g_bucketedNNUE);
+            if (g_useBucketedNNUE2) {
+                ensureBucketedPersp(ply, b, WHITE, g_bucketedNNUE2, finny2, true);
+                ensureBucketedPersp(ply, b, BLACK, g_bucketedNNUE2, finny2, true);
+                const int secondary = bucketedOut(ast[ply].acc2.v[b.stm],
+                                                  ast[ply].acc2.v[b.stm ^ 1], b, g_bucketedNNUE2);
+                nnueScore = averageNNUE(primary, secondary);
+            } else {
+                nnueScore = primary;
+            }
 #ifdef NNUE_CHECK
             const int ref = nnueEvalFull(b);
             if (nnueScore != ref) {
@@ -2785,7 +2888,10 @@ struct Search {
     }
     void setChild(int ply, const Move& m, bool isNull) {  // describe how ply+1 follows from ply
         AccNode& c = ast[ply + 1];
-        c.valid = false; c.bValid[0] = false; c.bValid[1] = false; c.mv = m; c.isNull = isNull;
+        c.valid = false;
+        c.bValid[0] = false; c.bValid[1] = false;
+        c.b2Valid[0] = false; c.b2Valid[1] = false;
+        c.mv = m; c.isNull = isNull;
     }
 
     bool isRepetition(const Board& b) const {
@@ -2859,7 +2965,7 @@ struct Search {
     int qsearch(const Board& b, int alpha, int beta, int ply, bool verifyChecks = false) {
         pvLen[ply] = ply;
         ast[ply].bd = &b;
-        if ((nodes++ & 2047) == 0) checkTime();
+        if ((nodes++ & 1023) == 0) checkTime();
         if (stopped) return 0;
         const bool check = b.inCheck(b.stm);
         if (ply > 0) {
@@ -2880,12 +2986,13 @@ struct Search {
         const int alphaOrig = alpha;
         const bool isPv = beta - alpha > 1;
         Move ttMove, bestMove;
-        bool hasTT = false;
+        bool hasTT = false, ttPv = isPv;
         if (g_feat & 8) {
             TTEntry te;
             if (tt->probe(b.key, te)) {
                 ttMove = te.move;
                 hasTT = ttMove.from != ttMove.to;
+                ttPv = ttPv || ((te.gf & 0x80) != 0);
                 if (!isPv && !verifyChecks && b.half < 90) {
                     int s = fromTT(te.score, ply);
                     int fl = te.gf & 3;
@@ -2896,6 +3003,12 @@ struct Search {
         int best = -INF;
         if (!check) {
             best = eval(b, ply);
+            if (g_feat & 65536) {
+                const int corr = (2 * (int)corrHist[b.stm][pawnIdx(b)] +
+                                  (int)nonPawnCorr[b.stm][WHITE][nonPawnIdx(b, WHITE)] +
+                                  (int)nonPawnCorr[b.stm][BLACK][nonPawnIdx(b, BLACK)]) / 24;
+                best += std::max(-160, std::min(160, corr));
+            }
             if (best >= beta) return best;
             if (best > alpha) alpha = best;
         }
@@ -2972,18 +3085,20 @@ struct Search {
         }
         if (legal == 0) {
             if (check) return -MATE + ply;
-            // No capture was playable. Stalemate is only plausible in sparse positions, and checking it needs a full
-            // legal move generation (a board copy per move) at millions of leaves per second, so crowded positions
-            // simply return the stand-pat value; the main search detects stalemate at its own nodes.
             if (popcount(b.all) <= 10) {
                 MoveList allMoves;
-                b.genLegal(allMoves);
-                if (allMoves.n == 0) return drawScore(b);
+                b.genPseudo(allMoves);
+                const Board::PinCheckInfo pci = b.computePinInfo();
+                bool anyLegal = false;
+                for (int k = 0; k < allMoves.n; k++) {
+                    if (b.isLegal(allMoves.m[k], pci)) { anyLegal = true; break; }
+                }
+                if (!anyLegal) return drawScore(b);
             }
         }
         if (g_feat & 8) {
             int flag = best <= alphaOrig ? TT_UPPER : best >= beta ? TT_LOWER : TT_EXACT;
-            tt->store(b.key, flag == TT_UPPER ? Move() : bestMove, toTT(best, ply), 0, flag);
+            tt->store(b.key, flag == TT_UPPER ? Move() : bestMove, toTT(best, ply), 0, flag, ttPv);
         }
         return best;
     }
@@ -2993,7 +3108,7 @@ struct Search {
                 bool cutNode = false, Move excluded = Move()) {
         pvLen[ply] = ply;
         ast[ply].bd = &b;
-        if ((nodes++ & 2047) == 0) checkTime();
+        if ((nodes++ & 1023) == 0) checkTime();
         if (stopped) return 0;
         const bool hasExcl = excluded.from != excluded.to;
         if (ply == 0) dblExt[0] = 0;
@@ -3027,13 +3142,14 @@ struct Search {
         Move ttMove;
         bool hasTT = false;
         int ttScore = 0, ttDepth = -1, ttFlag = TT_UPPER;
-        bool ttHit = false;
+        bool ttHit = false, ttPv = isPv;
         {
             TTEntry te;
             if (tt->probe(b.key, te)) {
                 ttMove = te.move;
                 hasTT = ttMove.from != ttMove.to;
                 ttHit = true;
+                ttPv = ttPv || ((te.gf & 0x80) != 0);
                 ttScore = fromTT(te.score, ply); ttDepth = te.depth; ttFlag = te.gf & 3;
                 if (!hasExcl && ply > 0 && !isPv && b.half < 90 && ttDepth >= depth) {
                     if (ttFlag == TT_EXACT || (ttFlag == TT_LOWER && ttScore >= beta) || (ttFlag == TT_UPPER && ttScore <= alpha))
@@ -3094,7 +3210,7 @@ struct Search {
             if (depth <= 5 && pruneEval - 110 * depth + (improving ? 60 : 0) >= beta) return pruneEval;
             // Null move: give the opponent a free move; if we still beat beta, prune (with Zugzwang verification).
             if (canNull && !hasExcl && ply >= minNmpPly && depth >= 3 && pruneEval >= beta && b.hasNonPawnMaterial(b.stm)) {
-                int R = 2 + depth / 4 + std::min(2, (pruneEval - beta) / 200);
+                int R = 3 + depth / 4 + std::min(3, (pruneEval - beta) / 200);
                 Board c = b;
                 c.makeNull();
                 keys.push_back(c.key);
@@ -3244,8 +3360,8 @@ struct Search {
             // Shallow-depth pruning (runs BEFORE Board copy-make!).
             if (!isPv && !check && legal > 1 && best > -(MATE - MAX_PLY)) {
                 if (quiet && !givesCheck) {
-                    if (depth <= 3 && legal >= ((g_feat & 1) ? (improving ? 5 : 3) : 4) + depth * depth) continue;  // late move pruning
-                    if (depth <= 3 && pruneEval + 90 + 90 * depth <= alpha) continue;   // futility
+                    if (depth <= 4 && legal >= ((g_feat & 1) ? (improving ? 6 : 3) : 4) + depth * depth) continue;  // late move pruning
+                    if (depth <= 4 && pruneEval + 90 + (improving ? 105 : 75) * depth <= alpha) continue;   // improving-aware futility
                     if ((g_feat & 128) && depth <= 4 && hs < -1800 * depth) continue;     // history pruning
                     if (depth <= 3 && !see_ge(b, m, -30 * depth * depth)) continue;  // quiet SEE pruning
                 } else if (!quiet && !givesCheck && !m.promo && depth <= 4 && !see_ge(b, m, -80 * depth)) {
@@ -3292,7 +3408,7 @@ struct Search {
                 if (depth >= 3 && legal > (isPv ? 3 : 2) && !check && !givesCheck) {
                     if (quiet) {
                         int r1024 = lmrTable[std::min(depth, 63)][std::min(legal, 63)];
-                        if (isPv) r1024 -= 1024;
+                        if (ttPv) r1024 -= 1024;
                         if ((g_feat & 1) && !improving) r1024 += 1024;
                         if (g_feat & 2) r1024 -= std::max(-2048, std::min(2048, hs / 4));
                         if ((g_feat & 512) && cutNode) r1024 += 1024;
@@ -3333,7 +3449,10 @@ struct Search {
             }
             keys.pop_back();
             if (stopped) return 0;
-            if (ply == 0) rootNodes[m.from][m.to] += nodes - nodesBefore;
+            if (ply == 0) {
+                rootNodes[m.from][m.to] += nodes - nodesBefore;
+                rootMoveScores.push_back({m, score});
+            }
             if (score > best) {
                 best = score; bestRaw = rawScore; bestMove = m; bestFromRep = directRep;
                 if (ply == 0) { iterBest = m; rootBest = score; }
@@ -3395,7 +3514,7 @@ struct Search {
                     updCorr(nonPawnCorr[b.stm][WHITE][nonPawnIdx(b, WHITE)]);
                     updCorr(nonPawnCorr[b.stm][BLACK][nonPawnIdx(b, BLACK)]);
                 }
-                tt->store(b.key, flag == TT_UPPER ? Move() : bestMove, toTT(ttStoreScore, ply), depth, flag);
+                tt->store(b.key, flag == TT_UPPER ? Move() : bestMove, toTT(ttStoreScore, ply), depth, flag, ttPv);
             }
         }
         return best;
@@ -3415,6 +3534,9 @@ struct Search {
         std::memset(prevRootNodes, 0, sizeof prevRootNodes);
         nodes = 0; stopped = false; hasPv = false; hardMs = hardMsIn; lastScore = 0;
         completedDepth = 0; completedScore = -INF; completedMove = Move();
+        rootVerified = false;
+        rootMoveScores.clear();
+        completedRootScores.clear();
         if (!isHelper) lastInfoLine.clear();
         if (g_feat & 16) {  // keep what was learned earlier in the game, but age it
             for (int* p = &hist[0][0][0]; p != &hist[0][0][0] + 2 * 64 * 64; ++p) *p /= 2;
@@ -3428,7 +3550,9 @@ struct Search {
         for (auto& k : killers) k[0] = k[1] = Move();
         if (!isHelper) tt->newSearch();
         t0 = std::chrono::steady_clock::now();
-        ast[0].valid = false; ast[0].bValid[0] = false; ast[0].bValid[1] = false;
+        ast[0].valid = false;
+        ast[0].bValid[0] = false; ast[0].bValid[1] = false;
+        ast[0].b2Valid[0] = false; ast[0].b2Valid[1] = false;
 
         MoveList legalMoves;
         root.genLegal(legalMoves);
@@ -3541,7 +3665,7 @@ struct Search {
         } restoreRestrict{this, autoRestrictedDraw};
         Move best = legalMoves.m[0];  // fallback if we run out of time at depth 1
         iterBest = best;
-        if (!isHelper && legalMoves.n == 1 && softMs < 1e17) {
+        if (!isHelper && !rootVerification && legalMoves.n == 1 && softMs < 1e17) {
             Board after = root;
             after.make(best);
             const int onlySc = insufficientMaterial(after) ? 0 : -eval(after, 1);
@@ -3563,7 +3687,9 @@ struct Search {
                     rootScar[se.from][se.to][se.promo] = (int16_t)(-se.penalty);
             }
             ast[0].bd = &root;
-            ast[0].valid = false; ast[0].bValid[0] = false; ast[0].bValid[1] = false;
+            ast[0].valid = false;
+            ast[0].bValid[0] = false; ast[0].bValid[1] = false;
+            ast[0].b2Valid[0] = false; ast[0].b2Valid[1] = false;
             lastScore = root.inCheck(root.stm) ? 0 : eval(root, 0);
             if (g_contempt < 0 && legalMoves.n >= 2 && popcount(root.all) >= 7) {
                 for (int i = 0; i < legalMoves.n; i++) {
@@ -3600,7 +3726,9 @@ struct Search {
                     rootCorridor[rm.from][rm.to] = cb;
                 }
             }
-            ast[0].valid = false; ast[0].bValid[0] = false; ast[0].bValid[1] = false;
+            ast[0].valid = false;
+            ast[0].bValid[0] = false; ast[0].bValid[1] = false;
+            ast[0].b2Valid[0] = false; ast[0].b2Valid[1] = false;
         }
 
         // Helper threads skip some depths so that they spread over different parts of the tree.
@@ -3622,6 +3750,7 @@ struct Search {
             if (d >= 5) { alpha = std::max(-INF, prevScore - delta); beta = std::min(INF, prevScore + delta); }
             while (true) {
                 rootBest = -INF;
+                rootMoveScores.clear();
                 score = negamax(root, d, alpha, beta, 0);
                 if (stopped) break;
                 if (score <= alpha) {
@@ -3655,6 +3784,7 @@ struct Search {
             hasPv = true;
             std::memcpy(prevRootNodes, rootNodes, sizeof rootNodes);
             completedDepth = d; completedMove = best; completedScore = score;
+            completedRootScores = rootMoveScores;
             const int scoreDrop = d >= 2 ? (prevScore - score) : 0;
             const int scoreSwing = d >= 2 ? std::abs(score - prevScore) : 0;
             prevScore = score;
@@ -3707,8 +3837,81 @@ struct Search {
                 continue;
             }
             // Next depth usually costs ~2x+ the last one: skip it if it would exceed hard limit.
-            if (ms >= soft || ms + 2.0 * iterMs > std::min(hardMs, soft * 2.5)) break;
+            if (!rootVerification &&
+                (ms >= soft || ms + 2.0 * iterMs > std::min(hardMs, soft * 2.5))) break;
         }
+        if ((g_feat & FEAT_ROOT_VERIFY) && !rootVerification && !isHelper &&
+            !rootMovesRestricted && !stopped && !g_pondering.load(std::memory_order_relaxed) &&
+            completedDepth >= 5 && completedScore >= 175 &&
+            completedScore < MATE - MAX_PLY && completedMove.from != completedMove.to) {
+            std::vector<RootMoveScore> ordered = completedRootScores;
+            std::stable_sort(ordered.begin(), ordered.end(), [](const RootMoveScore& a, const RootMoveScore& b) {
+                return a.score > b.score;
+            });
+            Move challenger;
+            for (const RootMoveScore& candidate : ordered) {
+                if (sameMove(candidate.move, completedMove)) continue;
+                if (candidate.score < completedScore - 300) break;
+                challenger = candidate.move;
+                break;
+            }
+
+            if (challenger.from != challenger.to) {
+                const int verifyDepth = std::min(maxDepth, completedDepth + 1);
+                double budgetMs = 1e18;
+                if (hardMs < 1e17) {
+                    const double rem = hardMs - clockElapsedMs();
+                    budgetMs = (rem > 120.0) ? std::min(softMs * 0.35, rem * 0.65) : 0.0;
+                }
+                if (verifyDepth > 0 && budgetMs >= 2.0) {
+                    auto verifier = std::make_unique<Search>();
+                    verifier->tt = tt;
+                    verifier->keys = keys;
+                    verifier->rootVerification = true;
+                    verifier->rootMovesRestricted = true;
+                    verifier->rootMoves = {completedMove, challenger};
+                    verifier->verbose = false;
+                    verifier->nodeLimit = nodeLimit == ~0ULL ? ~0ULL :
+                        (nodeLimit > nodes ? nodeLimit - nodes : 0);
+                    if (verifier->nodeLimit > 0) {
+                        verifier->think(root, verifyDepth, budgetMs, budgetMs);
+                        nodes += verifier->nodes;
+                        if (verifier->completedDepth >= verifyDepth &&
+                            sameMove(verifier->completedMove, challenger)) {
+                            best = completedMove = iterBest = pvMove = challenger;
+                            completedScore = lastScore = rootBest = verifier->completedScore;
+                            completedDepth = rootDepth = verifier->completedDepth;
+                            pvLen[0] = (int)std::min((size_t)(MAX_PLY + 2), (size_t)verifier->pvLen[0]);
+                            for (int i = 0; i < pvLen[0]; i++) pv[0][i] = verifier->pv[0][i];
+                            rootVerified = true;
+
+                            const double ms = elapsedMs();
+                            const U64 totalNodes = nodes + g_helperNodes.load(std::memory_order_relaxed);
+                            std::ostringstream os;
+                            os << "info depth " << completedDepth << " "
+                               << formatScoreAndWdl(completedScore, popcount(root.all))
+                               << " nodes " << totalNodes << " nps "
+                               << (U64)(totalNodes * 1000.0 / std::max(ms, 1.0))
+                               << " time " << (long long)ms << " pv " << pvString(best);
+                            lastInfoLine = os.str();
+                            if (verbose) {
+                                emit("info string root verification selected " + moveStr(challenger));
+                                emit(lastInfoLine);
+                            }
+                        } else if (verbose && verifier->completedDepth >= verifyDepth) {
+                            emit("info string root verification retained the primary move");
+                        } else if (verbose) {
+                            emit("info string root verification incomplete; keeping the primary search result");
+                        }
+                    } else if (verbose) {
+                        emit("info string root verification skipped because the node limit was reached");
+                    }
+                } else if (verbose) {
+                    emit("info string root verification skipped because the time budget was exhausted");
+                }
+            }
+        }
+
         // If hunting for a direct checkmate in a TB_WIN position and no forced checkmate was found yet,
         // play Fathom's exact DTZ-optimal move so 50-move conversion is 100% guaranteed.
         if (syzygyWinMateHunt && completedScore < MATE - MAX_PLY) {
@@ -3794,9 +3997,11 @@ void uciLoop() {
                  "option name Aggression type spin default 0 min 0 max 200\n"
                  "option name ScarFile type string default <empty>\n"
                  "option name HKPMatAnchor type spin default 100 min 0 max 200\n"
-                 "option name EvalFile type string default models/nnue_v3_h768.bin\noption name UseNNUE type check default true\n"
+                 "option name EvalFile type string default models/nnue_v3_h768.bin\n"
+                 "option name EvalFile2 type string default <empty>\n"
+                 "option name UseNNUE type check default true\n"
                  "option name Features type spin default " + std::to_string(g_feat) + " min 0 max " + std::to_string(FEAT_MAX) + "\n"
-                 "info string " + g_nnueInfo + "\nuciok");
+                 "info string " + g_nnueInfo + "\ninfo string " + g_nnueInfo2 + "\nuciok");
         } else if (cmd == "isready") {
             emit("readyok");
         } else if (cmd == "setoption") {
@@ -3850,6 +4055,11 @@ void uciLoop() {
                 if (!loadNNUE(value)) g_nnueInfo = "NNUE load FAILED: " + value + " (" + g_nnueError + ")";
                 searcher.ownTT.clear();
                 emit("info string " + g_nnueInfo);
+            } else if (name == "EvalFile2") {
+                if (!loadSecondNNUE(value))
+                    g_nnueInfo2 = "NNUE2 load FAILED: " + value + " (" + g_nnueError + ")";
+                searcher.ownTT.clear();
+                emit("info string " + g_nnueInfo2);
             } else if (name == "Ponder") {
                 g_uciPonderOpt = (value == "true");
             } else if (name == "UCI_ShowWDL") {
@@ -3934,28 +4144,32 @@ void uciLoop() {
             if (movetime >= 0) {
                 soft = hard = std::max(1.0, movetime - 10);
             } else if (myTime >= 0) {
+                const double reserve = std::min(65.0, std::max(myTime * 0.05, std::min(myTime * 0.40, 55.0)));
+                const double safeTime = std::max(1.0, myTime - reserve);
                 if (inc > 0) {
-                    // Spend more time in Blitz/Rapid/Classical when clock is healthy, while keeping a reserve when low.
+                    // Spend more time in Blitz/Rapid/Classical when clock is healthy, while keeping a reserve for long games & low clock.
                     const int pieces = popcount(board.all);
-                    const bool healthyClock = (myTime > 15000.0);
+                    const bool healthyClock = (safeTime > 15000.0);
+                    const bool longIncGame = (safeTime > 30000.0 && inc >= 1000.0);
                     const double movesLeft = movestogo > 0 ? movestogo + 1.0 :
+                        longIncGame  ? (pieces >= 24 ? 25.0 : pieces >= 14 ? 21.0 : 16.0) :
                         healthyClock ? (pieces >= 24 ? 20.0 : pieces >= 14 ? 16.0 : 13.0)
                                      : (pieces >= 24 ? 26.0 : pieces >= 14 ? 21.0 : 17.0);
-                    const double opt = myTime / movesLeft + inc;
-                    const double softFactor = (g_feat & 4096) ? (myTime < 8000.0 ? 0.55 : healthyClock ? 1.05 : 0.72) : 0.75;
+                    const double opt = safeTime / movesLeft + inc;
+                    const double softFactor = (g_feat & 4096) ? (safeTime < 8000.0 ? 0.55 : healthyClock ? 1.05 : 0.72) : 0.75;
                     soft = opt * softFactor;
-                    const double hardFrac = (myTime < 5000.0) ? 0.22 : !healthyClock ? 0.30 : 0.45;
-                    hard = std::max(1.0, std::min(opt * (healthyClock ? 3.2 : 2.2), myTime * hardFrac));
+                    const double hardFrac = (safeTime < 5000.0) ? 0.22 : !healthyClock ? 0.30 : 0.45;
+                    hard = std::max(1.0, std::min(opt * (healthyClock ? 3.2 : 2.2), safeTime * hardFrac));
                 } else {
-                    const double movesLeftNoInc = (myTime <= 70000) ? 32.0 : 20.0;
-                    const double opt = myTime / (movestogo > 0 ? movestogo + 1 : movesLeftNoInc);
+                    const double movesLeftNoInc = (safeTime <= 70000) ? 32.0 : 20.0;
+                    const double opt = safeTime / (movestogo > 0 ? movestogo + 1 : movesLeftNoInc);
                     if (g_feat & 4096) {
-                        double scale = myTime < 3000 ? 0.22 : myTime < 8000 ? 0.34 : myTime < 20000 ? 0.52 : myTime < 45000 ? 0.72 : 0.88;
+                        double scale = safeTime < 3000 ? 0.22 : safeTime < 8000 ? 0.34 : safeTime < 20000 ? 0.52 : safeTime < 45000 ? 0.72 : 0.88;
                         soft = opt * scale;
-                        hard = std::max(1.0, std::min(opt * 2.4, myTime * (myTime < 3000 ? 0.22 : 0.32)));
+                        hard = std::max(1.0, std::min(opt * 2.4, safeTime * (safeTime < 3000 ? 0.22 : 0.32)));
                     } else {
                         soft = opt * 0.4;
-                        hard = std::max(1.0, std::min(opt * 2.5, myTime * 0.35));
+                        hard = std::max(1.0, std::min(opt * 2.5, safeTime * 0.35));
                     }
                 }
             }
@@ -3985,7 +4199,7 @@ void uciLoop() {
                 Move m = searcher.think(root, depth, soft, hard);
                 g_helperStop = true;
                 for (auto& t : helperThreads) t.join();
-                if (!restrictRootMoves && !g_helpers.empty() && searcher.completedDepth > 0 &&
+                if (!restrictRootMoves && !searcher.rootVerified && !g_helpers.empty() && searcher.completedDepth > 0 &&
                     std::abs(searcher.completedScore) < MATE - MAX_PLY) {
                     std::vector<const Search*> threads = {&searcher};
                     int minScore = searcher.completedScore;
@@ -4301,15 +4515,25 @@ int main(int argc, char** argv) {
             loadScarFile(dir + "scars.txt");
         }
     };
+    auto loadSecondNNUEFromEnv = [&]() {
+        const char* e = std::getenv("EVALFILE2");
+        if (!e || !*e) return true;
+        if (loadSecondNNUE(e)) return true;
+        std::cerr << "Cannot load EVALFILE2 " << e << " (" << g_nnueError << ")\n";
+        return false;
+    };
 
     if (argc == 1) {
         autoLoadDefaultNNUE();
+        if (!loadSecondNNUEFromEnv()) return 1;
         uciLoop();
         return 0;
     }
 
     std::string mode = argv[1];
-    if (mode == "bench" || mode == "eval" || mode == "search") autoLoadDefaultNNUE();
+    if (mode == "bench" || mode == "eval" || mode == "search" || mode == "nnue-eval")
+        autoLoadDefaultNNUE();
+    if (!loadSecondNNUEFromEnv()) return 1;
     if (mode == "bench") {  // fixed-depth search over a position set: node count = signature, nps = speed
         static const char* fens[] = {
             "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
