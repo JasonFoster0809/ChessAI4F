@@ -2544,7 +2544,7 @@ struct Search {
         return b.stm == rootColor ? g_contempt : -g_contempt;
     }
     void checkTime() {
-        if (isHelper) g_helperNodes.fetch_add(2048, std::memory_order_relaxed);
+        if (isHelper) g_helperNodes.fetch_add(1024, std::memory_order_relaxed);
         if (g_stop.load(std::memory_order_relaxed) || (isHelper && g_helperStop.load(std::memory_order_relaxed)) ||
             nodes >= nodeLimit || clockElapsedMs() >= hardMs)
             stopped = true;
@@ -3380,6 +3380,7 @@ struct Search {
                     if (ext == 2) dblExt[ply]++;
                 } else if (sBeta >= beta) return sBeta;  // multi-cut: even without the hash move we beat beta
                 else if (ttScore >= beta) ext = -1;
+                else if (cutNode) ext = -1;
             }
 
             Board c = b;
