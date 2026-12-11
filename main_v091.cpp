@@ -2449,6 +2449,7 @@ struct Search {
     bool stopped = false, verbose = true, isHelper = false;
     bool rootVerification = false, rootVerified = false;
     bool rootMovesRestricted = false;
+    bool syzygyRestricted = false;
     std::vector<Move> rootMoves;
     struct RootMoveScore { Move move; int score; };
     std::vector<RootMoveScore> rootMoveScores, completedRootScores;
@@ -3571,6 +3572,7 @@ struct Search {
         }
         if (legalMoves.n == 0) return Move();
         bool autoRestrictedDraw = false;
+        syzygyRestricted = false;
         bool syzygyWinMateHunt = false;
         Move syzygyFallbackMove;
         if (!isHelper && !rootMovesRestricted && root.half < 100 && !isRepetition(root)) {
@@ -3612,6 +3614,7 @@ struct Search {
                         rootMoves = winMoves;
                         rootMovesRestricted = true;
                         autoRestrictedDraw = true;
+                        syzygyRestricted = true;
                         syzygyWinMateHunt = true;
                         syzygyFallbackMove = tbMove;
                         legalMoves = winList;
@@ -3656,6 +3659,7 @@ struct Search {
                     rootMoves = safeDraws;
                     rootMovesRestricted = true;
                     autoRestrictedDraw = true;
+                    syzygyRestricted = true;
                     legalMoves = safeList;
                 }
             }
@@ -4200,7 +4204,7 @@ void uciLoop() {
                 Move m = searcher.think(root, depth, soft, hard);
                 g_helperStop = true;
                 for (auto& t : helperThreads) t.join();
-                if (!restrictRootMoves && !searcher.rootVerified && !g_helpers.empty() && searcher.completedDepth > 0 &&
+                if (!restrictRootMoves && !searcher.syzygyRestricted && !searcher.rootVerified && !g_helpers.empty() && searcher.completedDepth > 0 &&
                     std::abs(searcher.completedScore) < MATE - MAX_PLY) {
                     std::vector<const Search*> threads = {&searcher};
                     int minScore = searcher.completedScore;
