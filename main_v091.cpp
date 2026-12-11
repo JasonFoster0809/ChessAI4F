@@ -3466,7 +3466,7 @@ struct Search {
                     pvLen[ply] = std::max(ply + 1, pvLen[ply + 1]);
                 }
                 if (alpha >= beta) {
-                    const int bonus = std::min(depth * depth * 16, 1200);
+                    const int bonus = std::min(depth * depth * 28, 1500);
                     if (quiet) {
                         if (!sameMove(killers[ply][0], m)) { killers[ply][1] = killers[ply][0]; killers[ply][0] = m; }
                         if ((g_feat & 4) && prev) counter[prev->from][prev->to] = m;
