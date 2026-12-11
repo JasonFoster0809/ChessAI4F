@@ -3045,7 +3045,7 @@ struct Search {
                 if (isQuiet(m)) continue;
                 const int victim = (m.flags & F_EP) ? PAWN : b.mb[m.to];
                 const int mover = b.mb[m.from];
-                if (!m.promo && SEE_VAL[victim] < SEE_VAL[mover] && !see_ge(b, m, 0)) continue;
+                if (!m.promo && (SEE_VAL[victim] < SEE_VAL[mover] || (victim != PAWN && SEE_VAL[victim] == SEE_VAL[mover])) && !see_ge(b, m, 0)) continue;
                 if (!m.promo && best + PIECE_VAL[victim] + 200 <= alpha) continue;  // delta pruning
             }
             if (!b.isLegal(m, ci)) continue;
