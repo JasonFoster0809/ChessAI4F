@@ -1482,7 +1482,7 @@ __asm__(
     ".balign 16\n"
     ".global " BIT_ASM_SYM(g_embedded_nnue_start) "\n"
     BIT_ASM_SYM(g_embedded_nnue_start) ":\n"
-    ".incbin \"models/nnue_v3_h768.bin\"\n"
+    ".incbin \"models/nnue_v4_h768.bin\"\n"
     ".global " BIT_ASM_SYM(g_embedded_nnue_end) "\n"
     BIT_ASM_SYM(g_embedded_nnue_end) ":\n"
     ".text\n"
@@ -1503,7 +1503,7 @@ bool loadEmbeddedNNUE() {
     std::istream is(&mb);
     BucketedNNUE loaded;
     if (!loadBucketedNNUEStream(is, static_cast<std::streamoff>(end - begin), loaded)) return false;
-    activateBucketedNNUE(std::move(loaded), "embedded (models/nnue_v3_h768.bin)");
+    activateBucketedNNUE(std::move(loaded), "embedded (models/nnue_v4_h768.bin)");
     return true;
 }
 #endif
@@ -3986,7 +3986,7 @@ void uciLoop() {
         std::string cmd;
         is >> cmd;
         if (cmd == "uci") {
-            emit("id name BitChess 0.9.5\nid author you\noption name Hash type spin default 32 min 1 max 32768\n"
+            emit("id name BitChess 0.9.6\nid author you\noption name Hash type spin default 32 min 1 max 32768\n"
                  "option name Threads type spin default 1 min 1 max 64\n"
                  "option name Ponder type check default false\n"
                  "option name UCI_ShowWDL type check default true\n"
@@ -3998,7 +3998,7 @@ void uciLoop() {
                  "option name Aggression type spin default 0 min 0 max 200\n"
                  "option name ScarFile type string default <empty>\n"
                  "option name HKPMatAnchor type spin default 100 min 0 max 200\n"
-                 "option name EvalFile type string default models/nnue_v3_h768.bin\n"
+                 "option name EvalFile type string default models/nnue_v4_h768.bin\n"
                  "option name EvalFile2 type string default <empty>\n"
                  "option name UseNNUE type check default true\n"
                  "option name Features type spin default " + std::to_string(g_feat) + " min 0 max " + std::to_string(FEAT_MAX) + "\n"
@@ -4497,10 +4497,10 @@ int main(int argc, char** argv) {
         size_t cut = exe.find_last_of("/\\");
         if (cut != std::string::npos) dir = exe.substr(0, cut + 1);
         const std::string candidates[] = {
-            dir + "models/nnue_v3_h768.bin",
-            "models/nnue_v3_h768.bin",
-            dir + "nnue_v3_h768.bin",
-            "nnue_v3_h768.bin",
+            dir + "models/nnue_v4_h768.bin",
+            "models/nnue_v4_h768.bin",
+            dir + "nnue_v4_h768.bin",
+            "nnue_v4_h768.bin",
             dir + "nnue.bin",
             "nnue.bin",
         };

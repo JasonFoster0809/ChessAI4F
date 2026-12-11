@@ -1,6 +1,6 @@
 CXX ?= g++
 CC ?= gcc
-CXXFLAGS ?= -std=c++17 -O3 -march=native -flto -mpopcnt -pthread
+CXXFLAGS ?= -std=c++17 -O3 -mpopcnt -pthread
 CFLAGS ?= -O2
 LDFLAGS ?=
 EMBED_NNUE ?= 1
@@ -24,7 +24,7 @@ all: $(EXE)
 tbprobe.o: third_party/fathom/tbprobe.c
 	$(CC) $(CFLAGS) -Ithird_party/fathom -c $< -o $@
 
-$(EXE): main_v091.cpp tbprobe.o models/nnue_v3_h768.bin
+$(EXE): main_v091.cpp tbprobe.o models/nnue_v4_h768.bin
 	$(CXX) $(CXXFLAGS) $(NNUE_DEFINES) -Ithird_party/fathom -o $@ main_v091.cpp tbprobe.o $(LDFLAGS)
 
 clean:
