@@ -315,6 +315,7 @@ struct Board {
     int stm = WHITE, castling = 0, ep = -1, half = 0, full = 1;
     U64 key = 0;  // Zobrist hash
     U64 pawnKey = 0;
+    U64 minorKey = 0;
     U64 nonPawnKey[2] = {0, 0};
 
     Board() { std::fill(mb, mb + 64, (uint8_t)NO_PIECE); }
@@ -325,12 +326,18 @@ struct Board {
     void addPiece(int c, int p, int sq) {
         pc[c][p] |= bit(sq); occ[c] |= bit(sq); all |= bit(sq); mb[sq] = p; key ^= zPiece[c][p][sq];
         if (p == PAWN) pawnKey ^= zPiece[c][p][sq];
-        else nonPawnKey[c] ^= zPiece[c][p][sq];
+        else {
+            nonPawnKey[c] ^= zPiece[c][p][sq];
+            if (p == KNIGHT || p == BISHOP || p == KING) minorKey ^= zPiece[c][p][sq];
+        }
     }
     void removePiece(int c, int p, int sq) {
         pc[c][p] &= ~bit(sq); occ[c] &= ~bit(sq); all &= ~bit(sq); mb[sq] = NO_PIECE; key ^= zPiece[c][p][sq];
         if (p == PAWN) pawnKey ^= zPiece[c][p][sq];
-        else nonPawnKey[c] ^= zPiece[c][p][sq];
+        else {
+            nonPawnKey[c] ^= zPiece[c][p][sq];
+            if (p == KNIGHT || p == BISHOP || p == KING) minorKey ^= zPiece[c][p][sq];
+        }
     }
 
     bool setFen(const std::string& fen) {
@@ -2481,6 +2488,7 @@ struct Search {
     int16_t contHist[6][64][6][64];  // [prev piece][prev to][piece][to]
     int16_t capHist[6][64][6];       // [piece][to][victim]
     int16_t corrHist[2][16384];      // eval correction in 1/16 cp: [side to move][pawn-structure hash]
+    int16_t minorCorr[2][16384];     // [side to move][minor-piece + king hash]
     int16_t nonPawnCorr[2][2][16384]; // [side to move][piece color][non-pawn hash]
     Move counter[64][64];            // refutation of the opponent's previous move (indexed by its from/to)
     int evalStack[MAX_PLY + 4];      // static eval per ply (-INF while in check): used for "improving"
@@ -2914,6 +2922,7 @@ struct Search {
         std::fill(&capHist[0][0][0], &capHist[0][0][0] + 6 * 64 * 6, (int16_t)0);
         for (auto& row : counter) for (auto& mv : row) mv = Move();
         std::fill(&corrHist[0][0], &corrHist[0][0] + 2 * 16384, (int16_t)0);
+        std::fill(&minorCorr[0][0], &minorCorr[0][0] + 2 * 16384, (int16_t)0);
         std::fill(&nonPawnCorr[0][0][0], &nonPawnCorr[0][0][0] + 2 * 2 * 16384, (int16_t)0);
     }
 
@@ -2952,6 +2961,7 @@ struct Search {
     }
 
     static inline int pawnIdx(const Board& b) { return (int)(b.pawnKey & 16383); }
+    static inline int minorIdx(const Board& b) { return (int)(b.minorKey & 16383); }
     static inline int nonPawnIdx(const Board& b, int c) { return (int)(b.nonPawnKey[c] & 16383); }
 
     static void pickBest(MoveList& ml, int* sc, int i) {
@@ -3006,8 +3016,9 @@ struct Search {
             best = eval(b, ply);
             if (g_feat & 65536) {
                 const int corr = (2 * (int)corrHist[b.stm][pawnIdx(b)] +
+                                  (int)minorCorr[b.stm][minorIdx(b)] +
                                   (int)nonPawnCorr[b.stm][WHITE][nonPawnIdx(b, WHITE)] +
-                                  (int)nonPawnCorr[b.stm][BLACK][nonPawnIdx(b, BLACK)]) / 24;
+                                  (int)nonPawnCorr[b.stm][BLACK][nonPawnIdx(b, BLACK)]) / 28;
                 best += std::max(-160, std::min(160, corr));
             }
             if (best >= beta) return best;
@@ -3184,8 +3195,9 @@ struct Search {
         int staticEval = check ? -INF : eval(b, ply);
         if ((g_feat & 65536) && !check) {
             const int corr = (2 * (int)corrHist[b.stm][pawnIdx(b)] +
+                              (int)minorCorr[b.stm][minorIdx(b)] +
                               (int)nonPawnCorr[b.stm][WHITE][nonPawnIdx(b, WHITE)] +
-                              (int)nonPawnCorr[b.stm][BLACK][nonPawnIdx(b, BLACK)]) / 24;
+                              (int)nonPawnCorr[b.stm][BLACK][nonPawnIdx(b, BLACK)]) / 28;
             staticEval += std::max(-160, std::min(160, corr));
         }
         evalStack[ply] = staticEval;
@@ -3513,6 +3525,7 @@ struct Search {
                         e = (int16_t)std::max(-2048, std::min(2048, next));
                     };
                     updCorr(corrHist[b.stm][pawnIdx(b)]);
+                    updCorr(minorCorr[b.stm][minorIdx(b)]);
                     updCorr(nonPawnCorr[b.stm][WHITE][nonPawnIdx(b, WHITE)]);
                     updCorr(nonPawnCorr[b.stm][BLACK][nonPawnIdx(b, BLACK)]);
                 }
