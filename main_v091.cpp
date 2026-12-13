@@ -2845,10 +2845,10 @@ struct Search {
         // - When not yet ahead or behind (rootEval <= 50), boost attacking/activity pressure (up to 16 cp).
         // - Between +1.50 and +3.00, smoothly taper aggression down; above +3.00, drop aggression to 0 to convert cleanly.
         const int rootEval = (b.stm == rootColor) ? sc : -sc;
-        if (g_aggression > 0 && rootEval > -600 && rootEval < 300) {
+        if (g_aggression > 0 && rootEval > -600 && rootEval < 180) {
             const int effAggr = (rootEval <= 50) ? (g_aggression * 5) / 4
-                              : (rootEval < 150) ? g_aggression
-                                                 : (g_aggression * (300 - rootEval)) / 150;
+                              : (rootEval < 80)  ? g_aggression
+                                                 : (g_aggression * (180 - rootEval)) / 100;
             const int us = rootColor, them = us ^ 1;
             const int wk = lsb(b.pc[us][KING]), ek = lsb(b.pc[them][KING]);
             const int wf = wk & 7, ef = ek & 7;
@@ -2864,9 +2864,11 @@ struct Search {
                     const int broken = std::max(0, 3 - popcount(shieldMask[them][ek] & b.pc[them][PAWN]));
                     dyn += broken * 3;
                 }
-                const U64 wingPawns = b.pc[us][PAWN] & (fileMask[ef] | adjFileMask[ef]);
-                const U64 rank56 = (us == WHITE) ? 0x00FFFF0000000000ULL : 0x0000000000FFFF00ULL;
-                dyn += popcount(wingPawns & rank56) * 3;
+                if ((wf <= 2 && ef >= 5) || (wf >= 5 && ef <= 2)) {
+                    const U64 wingPawns = b.pc[us][PAWN] & (fileMask[ef] | adjFileMask[ef]);
+                    const U64 rank56 = (us == WHITE) ? 0x00FFFF0000000000ULL : 0x0000000000FFFF00ULL;
+                    dyn += popcount(wingPawns & rank56) * 3;
+                }
             }
             if (dyn != 0) {
                 const int cap = (rootEval <= 50) ? 16 : 12;
