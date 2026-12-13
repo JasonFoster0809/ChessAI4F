@@ -2491,6 +2491,7 @@ struct Search {
     int16_t minorCorr[2][16384];     // [side to move][minor-piece + king hash]
     int16_t nonPawnCorr[2][2][16384]; // [side to move][piece color][non-pawn hash]
     int16_t prevCorr[2][6][64];      // [side to move][prev piece][prev to]
+    int16_t prev2Corr[2][6][64];     // [side to move][2-ply prev piece][2-ply prev to]
     Move counter[64][64];            // refutation of the opponent's previous move (indexed by its from/to)
     int evalStack[MAX_PLY + 4];      // static eval per ply (-INF while in check): used for "improving"
     int dblExt[MAX_PLY + 4] = {};    // double-extension count along current search path
@@ -2928,6 +2929,7 @@ struct Search {
         std::fill(&minorCorr[0][0], &minorCorr[0][0] + 2 * 16384, (int16_t)0);
         std::fill(&nonPawnCorr[0][0][0], &nonPawnCorr[0][0][0] + 2 * 2 * 16384, (int16_t)0);
         std::fill(&prevCorr[0][0][0], &prevCorr[0][0][0] + 2 * 6 * 64, (int16_t)0);
+        std::fill(&prev2Corr[0][0][0], &prev2Corr[0][0][0] + 2 * 6 * 64, (int16_t)0);
     }
 
     int scoreMove(const Board& b, const Move& m, int ply, const Move* tm = nullptr, const Move* cm = nullptr,
@@ -2974,6 +2976,8 @@ struct Search {
                   (int)nonPawnCorr[b.stm][BLACK][nonPawnIdx(b, BLACK)];
         if (ply >= 1 && mvPiece[ply - 1] != NO_PIECE)
             raw += (int)prevCorr[b.stm][mvPiece[ply - 1]][mvTo[ply - 1]];
+        if (ply >= 2 && mvPiece[ply - 2] != NO_PIECE)
+            raw += (int)prev2Corr[b.stm][mvPiece[ply - 2]][mvTo[ply - 2]];
         return std::max(-160, std::min(160, raw / 28));
     }
 
@@ -3532,6 +3536,8 @@ struct Search {
                     updCorr(nonPawnCorr[b.stm][BLACK][nonPawnIdx(b, BLACK)]);
                     if (ply >= 1 && mvPiece[ply - 1] != NO_PIECE)
                         updCorr(prevCorr[b.stm][mvPiece[ply - 1]][mvTo[ply - 1]]);
+                    if (ply >= 2 && mvPiece[ply - 2] != NO_PIECE)
+                        updCorr(prev2Corr[b.stm][mvPiece[ply - 2]][mvTo[ply - 2]]);
                 }
                 tt->store(b.key, flag == TT_UPPER ? Move() : bestMove, toTT(ttStoreScore, ply), depth, flag, ttPv);
             }
