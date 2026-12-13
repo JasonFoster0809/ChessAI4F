@@ -3073,6 +3073,7 @@ struct Search {
             c.make(m);
             if (g_feat & 8) tt->prefetch(c.key);
             setChild(ply, m, false);
+            mvPiece[ply] = b.mb[m.from]; mvTo[ply] = m.to;
             keys.push_back(c.key);
             int score = -qsearch(c, -beta, -alpha, ply + 1, false);
             keys.pop_back();
@@ -3375,7 +3376,7 @@ struct Search {
             if (!isPv && !check && legal > 1 && best > -(MATE - MAX_PLY)) {
                 if (quiet && !givesCheck) {
                     if (depth <= 4 && legal >= ((g_feat & 1) ? (improving ? 6 : 3) : 4) + depth * depth) continue;  // late move pruning
-                    if (depth <= 4 && pruneEval + 90 + (improving ? 105 : 75) * depth <= alpha) continue;   // improving-aware futility
+                    if (depth <= 4 && pruneEval + 90 + (improving ? 105 : 75) * depth + hs / 64 <= alpha) continue;   // history & improving-aware futility
                     if ((g_feat & 128) && depth <= 4 && hs < -1800 * depth) continue;     // history pruning
                     if (depth <= 3 && !see_ge(b, m, -30 * depth * depth)) continue;  // quiet SEE pruning
                 } else if (!quiet && !givesCheck && !m.promo && depth <= 4 && !see_ge(b, m, -80 * depth)) {
