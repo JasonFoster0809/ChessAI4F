@@ -57,7 +57,7 @@ void emit(const std::string& s) {
 U64 knightAtt[64], kingAtt[64], pawnAtt[2][64];
 U64 fileMask[8], adjFileMask[8], passedMask[2][64], shieldMask[2][64];
 U64 lineBB[64][64], betweenBB[64][64];
-int castleMask[64];
+bool g_chess960 = false;
 int lmrTable[64][64];
 U64 zPiece[2][6][64], zCastle[16], zEp[8], zSide;
 
@@ -186,7 +186,6 @@ void initTables() {
                 if (rr == r + 1 || rr == r + 2) shieldMask[WHITE][sq] |= b;
                 if (rr == r - 1 || rr == r - 2) shieldMask[BLACK][sq] |= b;
             }
-        castleMask[sq] = 15;
     }
     initMagics(true);
     initMagics(false);
@@ -209,8 +208,6 @@ void initTables() {
     zSide = rnd();
     for (int d = 1; d < 64; d++)
         for (int m = 1; m < 64; m++) lmrTable[d][m] = (int)((0.75 + std::log((double)d) * std::log((double)m) / 2.25) * 1024.0);
-    castleMask[0] &= ~WQ;  castleMask[4] &= ~(WK | WQ);  castleMask[7] &= ~WK;
-    castleMask[56] &= ~BQ; castleMask[60] &= ~(BK | BQ); castleMask[63] &= ~BK;
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
     __builtin_cpu_init();
     extern bool g_hasAVX2;
@@ -239,9 +236,14 @@ struct MoveList {
 };
 
 std::string moveStr(const Move& m) {
+    int to = m.to;
+    if ((m.flags & F_CASTLE) && !g_chess960) {
+        const int base = m.from & 56;
+        to = base + (m.to > m.from ? 6 : 2);
+    }
     std::string s;
     s += char('a' + m.from % 8); s += char('1' + m.from / 8);
-    s += char('a' + m.to % 8);   s += char('1' + m.to / 8);
+    s += char('a' + to % 8);     s += char('1' + to / 8);
     if (m.promo) s += "?nbrqk"[m.promo];  // index 1..5 -> n b r q k
     return s;
 }
@@ -317,8 +319,14 @@ struct Board {
     U64 pawnKey = 0;
     U64 minorKey = 0;
     U64 nonPawnKey[2] = {0, 0};
+    uint8_t castleMask[64];
+    int8_t castleRook[2][2] = {{7, 0}, {63, 56}};
+    int8_t castleKing[2] = {4, 60};
 
-    Board() { std::fill(mb, mb + 64, (uint8_t)NO_PIECE); }
+    Board() {
+        std::fill(mb, mb + 64, (uint8_t)NO_PIECE);
+        std::fill(castleMask, castleMask + 64, (uint8_t)15);
+    }
 
     // En-passant square only enters the hash if the side to move can really capture there.
     bool epHashed() const { return ep >= 0 && (pawnAtt[stm ^ 1][ep] & pc[stm][PAWN]); }
@@ -365,19 +373,45 @@ struct Board {
         // Both sides need exactly one king, otherwise lsb(0) etc. is undefined behaviour.
         if (popcount(pc[WHITE][KING]) != 1 || popcount(pc[BLACK][KING]) != 1) return false;
         stm = (side == "w") ? WHITE : BLACK;
+        castleKing[WHITE] = (int8_t)lsb(pc[WHITE][KING]);
+        castleKing[BLACK] = (int8_t)lsb(pc[BLACK][KING]);
+        castleRook[WHITE][0] = castleRook[WHITE][1] = -1;
+        castleRook[BLACK][0] = castleRook[BLACK][1] = -1;
+        auto enableCastle = [&](int c, bool qside, int rSq) {
+            const int base = c == WHITE ? 0 : 56;
+            const int kSq = castleKing[c];
+            if ((kSq & 56) != base || (rSq & 56) != base) return;
+            if (!(pc[c][ROOK] & bit(rSq))) return;
+            if (qside ? (rSq >= kSq) : (rSq <= kSq)) return;
+            const int right = c == WHITE ? (qside ? WQ : WK) : (qside ? BQ : BK);
+            castling |= right;
+            castleRook[c][qside ? 1 : 0] = (int8_t)rSq;
+        };
         for (char ch : cast) {
-            if (ch == 'K') castling |= WK;
-            if (ch == 'Q') castling |= WQ;
-            if (ch == 'k') castling |= BK;
-            if (ch == 'q') castling |= BQ;
+            if (ch == 'K' || ch == 'k') {
+                const int c = (ch == 'K') ? WHITE : BLACK;
+                const int base = c == WHITE ? 0 : 56;
+                for (int f = 7; f > (castleKing[c] & 7); f--) {
+                    if (pc[c][ROOK] & bit(base + f)) { enableCastle(c, false, base + f); break; }
+                }
+            } else if (ch == 'Q' || ch == 'q') {
+                const int c = (ch == 'Q') ? WHITE : BLACK;
+                const int base = c == WHITE ? 0 : 56;
+                for (int f = 0; f < (castleKing[c] & 7); f++) {
+                    if (pc[c][ROOK] & bit(base + f)) { enableCastle(c, true, base + f); break; }
+                }
+            } else if (ch >= 'A' && ch <= 'H') {
+                const int rSq = ch - 'A';
+                enableCastle(WHITE, rSq < castleKing[WHITE], rSq);
+            } else if (ch >= 'a' && ch <= 'h') {
+                const int rSq = 56 + (ch - 'a');
+                enableCastle(BLACK, rSq < castleKing[BLACK], rSq);
+            }
         }
-        // Castling rights are only kept if the king and rook really are on their home squares.
-        if (!(pc[WHITE][KING] & bit(4))) castling &= ~(WK | WQ);
-        if (!(pc[BLACK][KING] & bit(60))) castling &= ~(BK | BQ);
-        if (!(pc[WHITE][ROOK] & bit(7)))  castling &= ~WK;
-        if (!(pc[WHITE][ROOK] & bit(0)))  castling &= ~WQ;
-        if (!(pc[BLACK][ROOK] & bit(63))) castling &= ~BK;
-        if (!(pc[BLACK][ROOK] & bit(56))) castling &= ~BQ;
+        if (castling & WK) { castleMask[castleKing[WHITE]] &= ~WK; castleMask[castleRook[WHITE][0]] &= ~WK; }
+        if (castling & WQ) { castleMask[castleKing[WHITE]] &= ~WQ; castleMask[castleRook[WHITE][1]] &= ~WQ; }
+        if (castling & BK) { castleMask[castleKing[BLACK]] &= ~BK; castleMask[castleRook[BLACK][0]] &= ~BK; }
+        if (castling & BQ) { castleMask[castleKing[BLACK]] &= ~BQ; castleMask[castleRook[BLACK][1]] &= ~BQ; }
         ep = -1;
         if (epS.size() >= 2 && epS[0] >= 'a' && epS[0] <= 'h' && epS[1] >= '1' && epS[1] <= '8')
             ep = (epS[0] - 'a') + (epS[1] - '1') * 8;
@@ -496,9 +530,11 @@ struct Board {
             return false;
         }
         if (m.flags & F_CASTLE) {
-            const int rFrom = m.to > m.from ? m.to + 1 : m.to - 2;
-            const int rTo   = m.to > m.from ? m.to - 1 : m.to + 1;
-            const U64 occAfter = (all ^ bit(m.from) ^ bit(rFrom)) | bit(m.to) | bit(rTo);
+            const int base = us == WHITE ? 0 : 56;
+            const bool kside = m.to > m.from;
+            const int kTo = base + (kside ? 6 : 2);
+            const int rTo = base + (kside ? 5 : 3);
+            const U64 occAfter = (all ^ bit(m.from) ^ bit(m.to)) | bit(kTo) | bit(rTo);
             return (rookAtt(rTo, occAfter) & bit(ci.oppKsq)) != 0;
         }
         if (m.flags & F_EP) {
@@ -526,11 +562,18 @@ struct Board {
         bool capture = m.flags & (F_CAPTURE | F_EP);
         if (m.flags & F_EP) removePiece(them, PAWN, us == WHITE ? m.to - 8 : m.to + 8);
         else if (m.flags & F_CAPTURE) removePiece(them, mb[m.to], m.to);
-        removePiece(us, p, m.from);
-        addPiece(us, m.promo ? m.promo : p, m.to);
         if (m.flags & F_CASTLE) {
-            if (m.to > m.from) { removePiece(us, ROOK, m.to + 1); addPiece(us, ROOK, m.to - 1); }
-            else               { removePiece(us, ROOK, m.to - 2); addPiece(us, ROOK, m.to + 1); }
+            const int base = us == WHITE ? 0 : 56;
+            const bool kside = m.to > m.from;
+            const int kTo = base + (kside ? 6 : 2);
+            const int rTo = base + (kside ? 5 : 3);
+            removePiece(us, KING, m.from);
+            removePiece(us, ROOK, m.to);
+            addPiece(us, KING, kTo);
+            addPiece(us, ROOK, rTo);
+        } else {
+            removePiece(us, p, m.from);
+            addPiece(us, m.promo ? m.promo : p, m.to);
         }
         ep = (m.flags & F_DOUBLE) ? (m.from + m.to) / 2 : -1;
         castling &= castleMask[m.from] & castleMask[m.to];
@@ -555,6 +598,29 @@ struct Board {
     }
 
     // capsOnly: captures, en passant and promotions only (quiescence search, when not in check).
+    bool canCastle(int us, bool kside) const {
+        const int right = us == WHITE ? (kside ? WK : WQ) : (kside ? BK : BQ);
+        if (!(castling & right)) return false;
+        const int kFrom = castleKing[us];
+        const int rFrom = castleRook[us][kside ? 0 : 1];
+        if (rFrom < 0) return false;
+        const int base = us == WHITE ? 0 : 56;
+        const int kTo = base + (kside ? 6 : 2);
+        const int rTo = base + (kside ? 5 : 3);
+        const U64 pathOcc = all ^ bit(kFrom) ^ bit(rFrom);
+        const U64 kPath = betweenBB[kFrom][kTo] | bit(kTo);
+        const U64 rPath = betweenBB[rFrom][rTo] | bit(rTo);
+        if (pathOcc & (kPath | rPath)) return false;
+        const int them = us ^ 1;
+        const U64 occNoRook = all ^ bit(rFrom);
+        const int step = kTo >= kFrom ? 1 : -1;
+        for (int sq = kFrom; ; sq += step) {
+            if (attackedOcc(sq, them, occNoRook)) return false;
+            if (sq == kTo) break;
+        }
+        return true;
+    }
+
     void genPseudo(MoveList& ml, bool capsOnly = false) const {
         int us = stm, them = us ^ 1;
         U64 notOwn = capsOnly ? occ[them] : ~occ[us];
@@ -596,18 +662,11 @@ struct Board {
         b = pc[us][QUEEN];  while (b) { int s = popLsb(b); emitMoves(s, (bishopAtt(s, all) | rookAtt(s, all)) & notOwn); }
         b = pc[us][KING];   while (b) { int s = popLsb(b); emitMoves(s, kingAtt[s] & notOwn); }
 
-        // Castling (rights imply king and rook are on their home squares)
-        int base = us == WHITE ? 0 : 56;
-        int kRight = us == WHITE ? WK : BK, qRight = us == WHITE ? WQ : BQ;
+        // Castling (standard & Chess960; encoded as kingSq -> rookSq)
+        const int kRight = us == WHITE ? WK : BK, qRight = us == WHITE ? WQ : BQ;
         if (!capsOnly && (castling & (kRight | qRight))) {
-            if (!attacked(base + 4, them)) {
-                if ((castling & kRight) && !(all & (bit(base + 5) | bit(base + 6))) &&
-                    !attacked(base + 5, them) && !attacked(base + 6, them))
-                    ml.add(base + 4, base + 6, F_CASTLE);
-                if ((castling & qRight) && !(all & (bit(base + 1) | bit(base + 2) | bit(base + 3))) &&
-                    !attacked(base + 3, them) && !attacked(base + 2, them))
-                    ml.add(base + 4, base + 2, F_CASTLE);
-            }
+            if (canCastle(us, true))  ml.add(castleKing[us], castleRook[us][0], F_CASTLE);
+            if (canCastle(us, false)) ml.add(castleKing[us], castleRook[us][1], F_CASTLE);
         }
     }
 
@@ -665,15 +724,9 @@ bool isPseudoLegal(const Board& b, const Move& m) {
         case QUEEN:  att = bishopAtt(m.from, b.all) | rookAtt(m.from, b.all); break;
         default: {   // KING
             if (m.flags == F_CASTLE) {
-                const int base = us == WHITE ? 0 : 56;
-                const int kRight = us == WHITE ? WK : BK, qRight = us == WHITE ? WQ : BQ;
-                if (m.from != base + 4 || b.attacked(base + 4, them)) return false;
-                if (m.to == base + 6)
-                    return (b.castling & kRight) && !(b.all & (bit(base + 5) | bit(base + 6))) &&
-                           !b.attacked(base + 5, them) && !b.attacked(base + 6, them);
-                if (m.to == base + 2)
-                    return (b.castling & qRight) && !(b.all & (bit(base + 1) | bit(base + 2) | bit(base + 3))) &&
-                           !b.attacked(base + 3, them) && !b.attacked(base + 2, them);
+                if (m.from != b.castleKing[us]) return false;
+                if (m.to == b.castleRook[us][0]) return b.canCastle(us, true);
+                if (m.to == b.castleRook[us][1]) return b.canCastle(us, false);
                 return false;
             }
             att = kingAtt[m.from];
@@ -2042,11 +2095,16 @@ void accCopyAndApply(const Acc& src, Acc& dst, const Board& par, const Move& m) 
     auto sub = [&](int c, int pt, int sq) { subSide[ns] = c; subP[ns] = pt; subS[ns] = sq; ns++; };
     if (m.flags & F_EP) sub(them, PAWN, us == WHITE ? m.to - 8 : m.to + 8);
     else if (m.flags & F_CAPTURE) sub(them, par.mb[m.to], m.to);
-    sub(us, p, m.from);
-    add(us, m.promo ? m.promo : p, m.to);
     if (m.flags & F_CASTLE) {
-        if (m.to > m.from) { sub(us, ROOK, m.to + 1); add(us, ROOK, m.to - 1); }
-        else               { sub(us, ROOK, m.to - 2); add(us, ROOK, m.to + 1); }
+        const int base = us == WHITE ? 0 : 56;
+        const bool kside = m.to > m.from;
+        const int kTo = base + (kside ? 6 : 2);
+        const int rTo = base + (kside ? 5 : 3);
+        sub(us, KING, m.from); sub(us, ROOK, m.to);
+        add(us, KING, kTo);    add(us, ROOK, rTo);
+    } else {
+        sub(us, p, m.from);
+        add(us, m.promo ? m.promo : p, m.to);
     }
     for (int persp = 0; persp < 2; persp++) {
         const int16_t *ar[2] = {nullptr, nullptr}, *sr[2] = {nullptr, nullptr};
@@ -2068,11 +2126,16 @@ void bucketedCopyAndApplyPersp(const BucketedNNUE& n, const int16_t* __restrict 
     auto sub = [&](int c, int pt, int sq) { subSide[ns] = c; subP[ns] = pt; subS[ns] = sq; ns++; };
     if (m.flags & F_EP) sub(them, PAWN, us == WHITE ? m.to - 8 : m.to + 8);
     else if (m.flags & F_CAPTURE) sub(them, par.mb[m.to], m.to);
-    sub(us, p, m.from);
-    add(us, m.promo ? m.promo : p, m.to);
     if (m.flags & F_CASTLE) {
-        if (m.to > m.from) { sub(us, ROOK, m.to + 1); add(us, ROOK, m.to - 1); }
-        else               { sub(us, ROOK, m.to - 2); add(us, ROOK, m.to + 1); }
+        const int base = us == WHITE ? 0 : 56;
+        const bool kside = m.to > m.from;
+        const int kTo = base + (kside ? 6 : 2);
+        const int rTo = base + (kside ? 5 : 3);
+        sub(us, KING, m.from); sub(us, ROOK, m.to);
+        add(us, KING, kTo);    add(us, ROOK, rTo);
+    } else {
+        sub(us, p, m.from);
+        add(us, m.promo ? m.promo : p, m.to);
     }
     const int16_t* w1 = n.w1.data();
     const int16_t *ar[2] = {nullptr, nullptr}, *sr[2] = {nullptr, nullptr};
@@ -2156,11 +2219,16 @@ void hkpCopyAndApplyPersp(const int16_t* __restrict s, int16_t* __restrict d,
     auto sub = [&](int c, int pt, int sq) { if (pt != KING) { subSide[ns] = c; subP[ns] = pt; subS[ns] = sq; ns++; } };
     if (m.flags & F_EP) sub(them, PAWN, us == WHITE ? m.to - 8 : m.to + 8);
     else if (m.flags & F_CAPTURE) sub(them, par.mb[m.to], m.to);
-    sub(us, p, m.from);
-    add(us, m.promo ? m.promo : p, m.to);
     if (m.flags & F_CASTLE) {
-        if (m.to > m.from) { sub(us, ROOK, m.to + 1); add(us, ROOK, m.to - 1); }
-        else               { sub(us, ROOK, m.to - 2); add(us, ROOK, m.to + 1); }
+        const int base = us == WHITE ? 0 : 56;
+        const bool kside = m.to > m.from;
+        const int kTo = base + (kside ? 6 : 2);
+        const int rTo = base + (kside ? 5 : 3);
+        sub(us, KING, m.from); sub(us, ROOK, m.to);
+        add(us, KING, kTo);    add(us, ROOK, rTo);
+    } else {
+        sub(us, p, m.from);
+        add(us, m.promo ? m.promo : p, m.to);
     }
     if (na == 0 && ns == 0) {
         std::memcpy(d, s, (size_t)h * sizeof(int16_t));
@@ -3328,7 +3396,7 @@ struct Search {
                 sc[k] = scoreMove(b, ml.m[k], ply, orderTT, hasCm ? &cmv : nullptr, c1, c2, c4, enemyPawnAtt);
         };
 
-        const bool singularOK = !hasExcl && (g_feat & 256) && ply > 0 && ply < 2 * rootDepth && staged && depth >= 8 &&
+        const bool singularOK = !hasExcl && (g_feat & 256) && ply > 0 && ply < 2 * rootDepth && staged && depth >= 6 &&
                                 ttDepth >= depth - 3 && ttFlag != TT_UPPER && std::abs(ttScore) < MATE - MAX_PLY;
 
         int best = -INF, bestRaw = -INF, legal = 0, nq = 0, nc = 0;
@@ -4028,6 +4096,7 @@ void uciLoop() {
                  "option name EvalFile type string default models/nnue_v4_h768.bin\n"
                  "option name EvalFile2 type string default <empty>\n"
                  "option name UseNNUE type check default true\n"
+                 "option name UCI_Chess960 type check default false\n"
                  "option name Features type spin default " + std::to_string(g_feat) + " min 0 max " + std::to_string(FEAT_MAX) + "\n"
                  "info string " + g_nnueInfo + "\ninfo string " + g_nnueInfo2 + "\nuciok");
         } else if (cmd == "isready") {
@@ -4041,6 +4110,7 @@ void uciLoop() {
             value.erase(0, value.find_first_not_of(" \t"));
             value.erase(value.find_last_not_of(" \t\r\n") + 1);
             if (name == "Hash" && !value.empty()) searcher.ownTT.resize((size_t)std::max(1, std::min(32768, std::stoi(value))));
+            else if (name == "UCI_Chess960" && !value.empty()) g_chess960 = (value == "true");
             else if (name == "Features" && !value.empty()) g_feat = std::max(0, std::min(FEAT_MAX, std::stoi(value)));
             else if (name == "Threads" && !value.empty()) {
                 g_threads = std::max(1, std::min(64, std::stoi(value)));
@@ -4368,10 +4438,10 @@ std::string boardFen(const Board& b) {
     }
     s += b.stm == WHITE ? " w " : " b ";
     std::string c;
-    if (b.castling & WK) c += 'K';
-    if (b.castling & WQ) c += 'Q';
-    if (b.castling & BK) c += 'k';
-    if (b.castling & BQ) c += 'q';
+    if (b.castling & WK) c += (g_chess960 ? char('A' + (b.castleRook[WHITE][0] & 7)) : 'K');
+    if (b.castling & WQ) c += (g_chess960 ? char('A' + (b.castleRook[WHITE][1] & 7)) : 'Q');
+    if (b.castling & BK) c += (g_chess960 ? char('a' + (b.castleRook[BLACK][0] & 7)) : 'k');
+    if (b.castling & BQ) c += (g_chess960 ? char('a' + (b.castleRook[BLACK][1] & 7)) : 'q');
     s += c.empty() ? "-" : c;
     s += ' ';
     if (b.ep >= 0) { s += char('a' + b.ep % 8); s += char('1' + b.ep / 8); } else s += '-';
