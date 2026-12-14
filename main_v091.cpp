@@ -4081,7 +4081,7 @@ void uciLoop() {
         std::string cmd;
         is >> cmd;
         if (cmd == "uci") {
-            emit("id name BitChess 0.9.6\nid author you\noption name Hash type spin default 32 min 1 max 32768\n"
+            emit("id name BitChess 0.9.7\nid author you\noption name Hash type spin default 32 min 1 max 32768\n"
                  "option name Threads type spin default 1 min 1 max 64\n"
                  "option name Ponder type check default false\n"
                  "option name UCI_ShowWDL type check default true\n"
