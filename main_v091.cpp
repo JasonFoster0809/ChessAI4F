@@ -305,6 +305,7 @@ struct HKP64NNUE {
 HKP64NNUE g_hkp64;
 bool g_useHKP64 = false;
 int g_hkpMatAnchor = 100;
+int g_evalScale = 0;  // 0 = use network header scale (400); >0 overrides bucketed NNUE eval scale (100..800)
 bool g_useNNUE = false;
 uint32_t g_nnGen = 1;  // bumped whenever the net changes or is toggled: invalidates accumulators already built
 std::string g_nnueInfo = "NNUE not loaded (using handcrafted eval)";
@@ -2144,7 +2145,8 @@ inline int bucketedOut(const int16_t* __restrict us, const int16_t* __restrict t
         }
     }
     const int64_t value = sum / n.qa + n.outBias[outputBucket];
-    return (int)(value * n.scale / ((int64_t)n.qa * n.qb));
+    const int effScale = (g_evalScale > 0) ? g_evalScale : n.scale;
+    return (int)(value * effScale / ((int64_t)n.qa * n.qb));
 }
 
 int bucketedNNUEEval(const Board& b, const BucketedNNUE& n) {
@@ -2184,7 +2186,8 @@ int bucketedNNUEEval(const Board& b, const BucketedNNUE& n) {
         sum += (int64_t)aThem * aThem * weights[h + i];
     }
     const int64_t value = sum / n.qa + n.outBias[outputBucket];
-    return (int)(value * n.scale / ((int64_t)n.qa * n.qb));
+    const int effScale = (g_evalScale > 0) ? g_evalScale : n.scale;
+    return (int)(value * effScale / ((int64_t)n.qa * n.qb));
 }
 
 inline int averageNNUE(int first, int second) {
@@ -4428,6 +4431,7 @@ void uciLoop() {
                  "option name Aggression type spin default 0 min 0 max 200\n"
                  "option name ScarFile type string default <empty>\n"
                  "option name HKPMatAnchor type spin default 100 min 0 max 200\n"
+                 "option name EvalScale type spin default 0 min 0 max 800\n"
                  "option name EvalFile type string default models/nnue_v4_h768.bin\n"
                  "option name EvalFile2 type string default <empty>\n"
                  "option name UseNNUE type check default true\n"
@@ -4468,6 +4472,13 @@ void uciLoop() {
                     g_aggression = aggr;
                     searcher.ownTT.clear();
                     searcher.lastContemptRootColor = -1;
+                }
+            }
+            else if (name == "EvalScale" && !value.empty()) {
+                const int sc = std::max(0, std::min(800, std::stoi(value)));
+                if (g_evalScale != sc) {
+                    g_evalScale = sc;
+                    searcher.ownTT.clear();
                 }
             }
             else if (name == "HKPMatAnchor" && !value.empty()) {
