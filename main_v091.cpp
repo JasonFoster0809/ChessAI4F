@@ -272,9 +272,10 @@ struct NNUE {
     int32_t b2 = 0;
 };
 NNUE g_nnue;
-constexpr int NN_BUCKETS = 8;
+constexpr int NN_MAX_BUCKETS = 16;
 constexpr int NN_OUTPUT_BUCKETS = 8;
 struct BucketedNNUE {
+    int kingBuckets = 8;
     int h = 0, qa = NN_QA, qb = 64, scale = 400;
     bool int16Safe = false;
     bool simdOutSafe = false;
@@ -309,6 +310,14 @@ uint32_t g_nnGen = 1;  // bumped whenever the net changes or is toggled: invalid
 std::string g_nnueInfo = "NNUE not loaded (using handcrafted eval)";
 
 // ---------- Board ----------
+struct CastleInfo {
+    uint8_t mask[64];
+    int8_t rook[2][2] = {{7, 0}, {63, 56}};
+    int8_t king[2] = {4, 60};
+    CastleInfo() { std::fill(mask, mask + 64, (uint8_t)15); }
+};
+CastleInfo g_castle;
+
 struct Board {
     U64 pc[2][6] = {};
     U64 occ[2] = {};
@@ -319,13 +328,9 @@ struct Board {
     U64 pawnKey = 0;
     U64 minorKey = 0;
     U64 nonPawnKey[2] = {0, 0};
-    uint8_t castleMask[64];
-    int8_t castleRook[2][2] = {{7, 0}, {63, 56}};
-    int8_t castleKing[2] = {4, 60};
 
     Board() {
         std::fill(mb, mb + 64, (uint8_t)NO_PIECE);
-        std::fill(castleMask, castleMask + 64, (uint8_t)15);
     }
 
     // En-passant square only enters the hash if the side to move can really capture there.
@@ -373,45 +378,46 @@ struct Board {
         // Both sides need exactly one king, otherwise lsb(0) etc. is undefined behaviour.
         if (popcount(pc[WHITE][KING]) != 1 || popcount(pc[BLACK][KING]) != 1) return false;
         stm = (side == "w") ? WHITE : BLACK;
-        castleKing[WHITE] = (int8_t)lsb(pc[WHITE][KING]);
-        castleKing[BLACK] = (int8_t)lsb(pc[BLACK][KING]);
-        castleRook[WHITE][0] = castleRook[WHITE][1] = -1;
-        castleRook[BLACK][0] = castleRook[BLACK][1] = -1;
+        std::fill(g_castle.mask, g_castle.mask + 64, (uint8_t)15);
+        g_castle.king[WHITE] = (int8_t)lsb(pc[WHITE][KING]);
+        g_castle.king[BLACK] = (int8_t)lsb(pc[BLACK][KING]);
+        g_castle.rook[WHITE][0] = g_castle.rook[WHITE][1] = -1;
+        g_castle.rook[BLACK][0] = g_castle.rook[BLACK][1] = -1;
         auto enableCastle = [&](int c, bool qside, int rSq) {
             const int base = c == WHITE ? 0 : 56;
-            const int kSq = castleKing[c];
+            const int kSq = g_castle.king[c];
             if ((kSq & 56) != base || (rSq & 56) != base) return;
             if (!(pc[c][ROOK] & bit(rSq))) return;
             if (qside ? (rSq >= kSq) : (rSq <= kSq)) return;
             const int right = c == WHITE ? (qside ? WQ : WK) : (qside ? BQ : BK);
             castling |= right;
-            castleRook[c][qside ? 1 : 0] = (int8_t)rSq;
+            g_castle.rook[c][qside ? 1 : 0] = (int8_t)rSq;
         };
         for (char ch : cast) {
             if (ch == 'K' || ch == 'k') {
                 const int c = (ch == 'K') ? WHITE : BLACK;
                 const int base = c == WHITE ? 0 : 56;
-                for (int f = 7; f > (castleKing[c] & 7); f--) {
+                for (int f = 7; f > (g_castle.king[c] & 7); f--) {
                     if (pc[c][ROOK] & bit(base + f)) { enableCastle(c, false, base + f); break; }
                 }
             } else if (ch == 'Q' || ch == 'q') {
                 const int c = (ch == 'Q') ? WHITE : BLACK;
                 const int base = c == WHITE ? 0 : 56;
-                for (int f = 0; f < (castleKing[c] & 7); f++) {
+                for (int f = 0; f < (g_castle.king[c] & 7); f++) {
                     if (pc[c][ROOK] & bit(base + f)) { enableCastle(c, true, base + f); break; }
                 }
             } else if (ch >= 'A' && ch <= 'H') {
                 const int rSq = ch - 'A';
-                enableCastle(WHITE, rSq < castleKing[WHITE], rSq);
+                enableCastle(WHITE, rSq < g_castle.king[WHITE], rSq);
             } else if (ch >= 'a' && ch <= 'h') {
                 const int rSq = 56 + (ch - 'a');
-                enableCastle(BLACK, rSq < castleKing[BLACK], rSq);
+                enableCastle(BLACK, rSq < g_castle.king[BLACK], rSq);
             }
         }
-        if (castling & WK) { castleMask[castleKing[WHITE]] &= ~WK; castleMask[castleRook[WHITE][0]] &= ~WK; }
-        if (castling & WQ) { castleMask[castleKing[WHITE]] &= ~WQ; castleMask[castleRook[WHITE][1]] &= ~WQ; }
-        if (castling & BK) { castleMask[castleKing[BLACK]] &= ~BK; castleMask[castleRook[BLACK][0]] &= ~BK; }
-        if (castling & BQ) { castleMask[castleKing[BLACK]] &= ~BQ; castleMask[castleRook[BLACK][1]] &= ~BQ; }
+        if (castling & WK) { g_castle.mask[g_castle.king[WHITE]] &= ~WK; g_castle.mask[g_castle.rook[WHITE][0]] &= ~WK; }
+        if (castling & WQ) { g_castle.mask[g_castle.king[WHITE]] &= ~WQ; g_castle.mask[g_castle.rook[WHITE][1]] &= ~WQ; }
+        if (castling & BK) { g_castle.mask[g_castle.king[BLACK]] &= ~BK; g_castle.mask[g_castle.rook[BLACK][0]] &= ~BK; }
+        if (castling & BQ) { g_castle.mask[g_castle.king[BLACK]] &= ~BQ; g_castle.mask[g_castle.rook[BLACK][1]] &= ~BQ; }
         ep = -1;
         if (epS.size() >= 2 && epS[0] >= 'a' && epS[0] <= 'h' && epS[1] >= '1' && epS[1] <= '8')
             ep = (epS[0] - 'a') + (epS[1] - '1') * 8;
@@ -576,7 +582,7 @@ struct Board {
             addPiece(us, m.promo ? m.promo : p, m.to);
         }
         ep = (m.flags & F_DOUBLE) ? (m.from + m.to) / 2 : -1;
-        castling &= castleMask[m.from] & castleMask[m.to];
+        castling &= g_castle.mask[m.from] & g_castle.mask[m.to];
         key ^= zCastle[castling] ^ zSide;
         half = (p == PAWN || capture) ? 0 : half + 1;
         if (us == BLACK) full++;
@@ -601,8 +607,8 @@ struct Board {
     bool canCastle(int us, bool kside) const {
         const int right = us == WHITE ? (kside ? WK : WQ) : (kside ? BK : BQ);
         if (!(castling & right)) return false;
-        const int kFrom = castleKing[us];
-        const int rFrom = castleRook[us][kside ? 0 : 1];
+        const int kFrom = g_castle.king[us];
+        const int rFrom = g_castle.rook[us][kside ? 0 : 1];
         if (rFrom < 0) return false;
         const int base = us == WHITE ? 0 : 56;
         const int kTo = base + (kside ? 6 : 2);
@@ -665,8 +671,8 @@ struct Board {
         // Castling (standard & Chess960; encoded as kingSq -> rookSq)
         const int kRight = us == WHITE ? WK : BK, qRight = us == WHITE ? WQ : BQ;
         if (!capsOnly && (castling & (kRight | qRight))) {
-            if (canCastle(us, true))  ml.add(castleKing[us], castleRook[us][0], F_CASTLE);
-            if (canCastle(us, false)) ml.add(castleKing[us], castleRook[us][1], F_CASTLE);
+            if (canCastle(us, true))  ml.add(g_castle.king[us], g_castle.rook[us][0], F_CASTLE);
+            if (canCastle(us, false)) ml.add(g_castle.king[us], g_castle.rook[us][1], F_CASTLE);
         }
     }
 
@@ -724,9 +730,9 @@ bool isPseudoLegal(const Board& b, const Move& m) {
         case QUEEN:  att = bishopAtt(m.from, b.all) | rookAtt(m.from, b.all); break;
         default: {   // KING
             if (m.flags == F_CASTLE) {
-                if (m.from != b.castleKing[us]) return false;
-                if (m.to == b.castleRook[us][0]) return b.canCastle(us, true);
-                if (m.to == b.castleRook[us][1]) return b.canCastle(us, false);
+                if (m.from != g_castle.king[us]) return false;
+                if (m.to == g_castle.rook[us][0]) return b.canCastle(us, true);
+                if (m.to == g_castle.rook[us][1]) return b.canCastle(us, false);
                 return false;
             }
             att = kingAtt[m.from];
@@ -1439,20 +1445,21 @@ bool loadBucketedNNUEStream(std::istream& f, std::streamoff fileSize, BucketedNN
         g_nnueError = "bad LCNNUE01 magic";
         return false;
     }
-    if (hdr[0] != NN_BUCKETS || hdr[1] < 1 || hdr[1] > NN_MAXH ||
+    const int kb = hdr[0];
+    if ((kb != 8 && kb != 16) || hdr[1] < 1 || hdr[1] > NN_MAXH ||
         hdr[2] != NN_OUTPUT_BUCKETS || hdr[3] != NN_QA || hdr[4] != 64 || hdr[5] != 400) {
         g_nnueError = "unsupported LCNNUE01 dimensions or quantisation constants";
         return false;
     }
     const int h = hdr[1];
     const std::streamoff expected = 8 + 6 * 4 +
-        2LL * ((int64_t)NN_BUCKETS * 768 * h + h + (int64_t)NN_OUTPUT_BUCKETS * 2 * h) +
+        2LL * ((int64_t)kb * 768 * h + h + (int64_t)NN_OUTPUT_BUCKETS * 2 * h) +
         4LL * NN_OUTPUT_BUCKETS;
     if (fileSize != expected) { g_nnueError = "unexpected file size"; return false; }
 
     BucketedNNUE n;
-    n.h = h; n.qa = hdr[3]; n.qb = hdr[4]; n.scale = hdr[5];
-    if (!readLE16Vector(f, n.w1, (size_t)NN_BUCKETS * 768 * h) ||
+    n.kingBuckets = kb; n.h = h; n.qa = hdr[3]; n.qb = hdr[4]; n.scale = hdr[5];
+    if (!readLE16Vector(f, n.w1, (size_t)kb * 768 * h) ||
         !readLE16Vector(f, n.b1, h) ||
         !readLE16Vector(f, n.outW, (size_t)NN_OUTPUT_BUCKETS * 2 * h)) {
         g_nnueError = "truncated weights";
@@ -1466,7 +1473,7 @@ bool loadBucketedNNUEStream(std::istream& f, std::streamoff fileSize, BucketedNN
     n.int16Safe = (h % 16 == 0);
     if (n.int16Safe) {
         std::vector<int> maxW(h, 0);
-        for (int b = 0; b < NN_BUCKETS && n.int16Safe; b++) {
+        for (int b = 0; b < kb && n.int16Safe; b++) {
             std::fill(maxW.begin(), maxW.end(), 0);
             for (int ft = 0; ft < 768; ft++) {
                 const int16_t* row = n.w1.data() + ((size_t)b * 768 + ft) * h;
@@ -1507,7 +1514,8 @@ void activateBucketedNNUE(BucketedNNUE&& loaded, const std::string& label) {
     g_useHKP64 = false;
     g_useNNUE = true;
     g_nnGen++;
-    g_nnueInfo = "NNUE loaded: " + label + " (king buckets 8, hidden " +
+    g_nnueInfo = "NNUE loaded: " + label + " (king buckets " +
+                 std::to_string(g_bucketedNNUE.kingBuckets) + ", hidden " +
                  std::to_string(g_bucketedNNUE.h) + ")";
     g_nnueError.clear();
 }
@@ -1671,7 +1679,8 @@ bool loadSecondNNUE(const std::string& path) {
     g_bucketedNNUE2 = std::move(loaded);
     g_useBucketedNNUE2 = true;
     g_nnGen++;
-    g_nnueInfo2 = "NNUE2 loaded: " + path + " (king buckets 8, hidden " +
+    g_nnueInfo2 = "NNUE2 loaded: " + path + " (king buckets " +
+                  std::to_string(g_bucketedNNUE2.kingBuckets) + ", hidden " +
                   std::to_string(g_bucketedNNUE2.h) + ")";
     g_nnueError.clear();
     return true;
@@ -1704,18 +1713,29 @@ inline int nnueOut(const int16_t* us, const int16_t* them) {
     return (int)std::min<int64_t>(std::max<int64_t>(cp, -20000), 20000);
 }
 
-inline void kingBucketInfo(const Board& b, int persp, int& bucket, bool& mirror) {
-    static constexpr int kingBucketTable[32] = {
+inline void kingBucketInfo(const Board& b, int persp, int& bucket, bool& mirror, int numBuckets = 8) {
+    static constexpr int kingBucketTable8[32] = {
         0, 1, 2, 3, 4, 4, 5, 5,
         6, 6, 7, 7, 6, 6, 7, 7,
         6, 6, 7, 7, 6, 6, 7, 7,
         6, 6, 7, 7, 6, 6, 7, 7
     };
+    static constexpr int kingBucketTable16[32] = {
+         0,  1,  2,  3,
+         4,  5,  6,  7,
+         8,  8,  9,  9,
+        10, 10, 11, 11,
+        12, 12, 13, 13,
+        12, 12, 13, 13,
+        14, 14, 15, 15,
+        14, 14, 15, 15
+    };
     int kingSq = lsb(b.pc[persp][KING]);
     if (persp == BLACK) kingSq ^= 56;
     mirror = (kingSq & 7) >= 4;
     if (mirror) kingSq ^= 7;
-    bucket = kingBucketTable[(kingSq / 8) * 4 + (kingSq & 7)];
+    const int idx = (kingSq / 8) * 4 + (kingSq & 7);
+    bucket = (numBuckets == 16) ? kingBucketTable16[idx] : kingBucketTable8[idx];
 }
 
 inline size_t bucketedIdx(int bucket, bool mirror, int color, int piece, int sq, int persp) {
@@ -1726,24 +1746,50 @@ inline size_t bucketedIdx(int bucket, bool mirror, int color, int piece, int sq,
 }
 
 #if defined(__x86_64__) || defined(_M_X64)
+#if defined(__AVX2__)
+#define BITCHESS_AVX2_ATTR
+#define BITCHESS_HAS_AVX2 true
+#else
 #if defined(__GNUC__) || defined(__clang__)
-__attribute__((target("avx2")))
+#define BITCHESS_AVX2_ATTR __attribute__((target("avx2")))
+#else
+#define BITCHESS_AVX2_ATTR
 #endif
+#define BITCHESS_HAS_AVX2 g_hasAVX2
+#endif
+
+BITCHESS_AVX2_ATTR
 inline int32_t bucketedDotAVX2(const int16_t* __restrict us, const int16_t* __restrict them,
                                const int16_t* __restrict wUs, const int16_t* __restrict wThem, int h) {
     const __m256i zero = _mm256_setzero_si256();
     const __m256i qa = _mm256_set1_epi16(NN_QA);
-    __m256i sum0 = zero, sum1 = zero;
-    for (int i = 0; i < h; i += 16) {
+    __m256i sum0 = zero, sum1 = zero, sum2 = zero, sum3 = zero;
+    int i = 0;
+    for (; i + 32 <= h; i += 32) {
+        __m256i u0 = _mm256_min_epi16(_mm256_max_epi16(_mm256_load_si256((const __m256i*)(us + i)), zero), qa);
+        __m256i u1 = _mm256_min_epi16(_mm256_max_epi16(_mm256_load_si256((const __m256i*)(us + i + 16)), zero), qa);
+        __m256i wu0 = _mm256_loadu_si256((const __m256i*)(wUs + i));
+        __m256i wu1 = _mm256_loadu_si256((const __m256i*)(wUs + i + 16));
+        sum0 = _mm256_add_epi32(sum0, _mm256_madd_epi16(_mm256_mullo_epi16(u0, wu0), u0));
+        sum1 = _mm256_add_epi32(sum1, _mm256_madd_epi16(_mm256_mullo_epi16(u1, wu1), u1));
+
+        __m256i t0 = _mm256_min_epi16(_mm256_max_epi16(_mm256_load_si256((const __m256i*)(them + i)), zero), qa);
+        __m256i t1 = _mm256_min_epi16(_mm256_max_epi16(_mm256_load_si256((const __m256i*)(them + i + 16)), zero), qa);
+        __m256i wt0 = _mm256_loadu_si256((const __m256i*)(wThem + i));
+        __m256i wt1 = _mm256_loadu_si256((const __m256i*)(wThem + i + 16));
+        sum2 = _mm256_add_epi32(sum2, _mm256_madd_epi16(_mm256_mullo_epi16(t0, wt0), t0));
+        sum3 = _mm256_add_epi32(sum3, _mm256_madd_epi16(_mm256_mullo_epi16(t1, wt1), t1));
+    }
+    for (; i < h; i += 16) {
         __m256i u = _mm256_min_epi16(_mm256_max_epi16(_mm256_load_si256((const __m256i*)(us + i)), zero), qa);
         __m256i wu = _mm256_loadu_si256((const __m256i*)(wUs + i));
         sum0 = _mm256_add_epi32(sum0, _mm256_madd_epi16(_mm256_mullo_epi16(u, wu), u));
 
         __m256i t = _mm256_min_epi16(_mm256_max_epi16(_mm256_load_si256((const __m256i*)(them + i)), zero), qa);
         __m256i wt = _mm256_loadu_si256((const __m256i*)(wThem + i));
-        sum1 = _mm256_add_epi32(sum1, _mm256_madd_epi16(_mm256_mullo_epi16(t, wt), t));
+        sum2 = _mm256_add_epi32(sum2, _mm256_madd_epi16(_mm256_mullo_epi16(t, wt), t));
     }
-    __m256i sum = _mm256_add_epi32(sum0, sum1);
+    __m256i sum = _mm256_add_epi32(_mm256_add_epi32(sum0, sum1), _mm256_add_epi32(sum2, sum3));
     __m128i s128 = _mm_add_epi32(_mm256_castsi256_si128(sum), _mm256_extracti128_si256(sum, 1));
     s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, 0x4E));
     s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, 0xB1));
@@ -1770,12 +1816,29 @@ inline int32_t bucketedDotSSE2(const int16_t* __restrict us, const int16_t* __re
     return _mm_cvtsi128_si32(s128);
 }
 
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((target("avx2")))
-#endif
+BITCHESS_AVX2_ATTR
 inline void accFusedAVX2_11(const int16_t* __restrict src, int16_t* __restrict dst,
                             const int16_t* __restrict a0, const int16_t* __restrict s0, int h) {
-    for (int i = 0; i < h; i += 16) {
+    int i = 0;
+    for (; i + 64 <= h; i += 64) {
+        __m256i v0 = _mm256_load_si256((const __m256i*)(src + i));
+        __m256i v1 = _mm256_load_si256((const __m256i*)(src + i + 16));
+        __m256i v2 = _mm256_load_si256((const __m256i*)(src + i + 32));
+        __m256i v3 = _mm256_load_si256((const __m256i*)(src + i + 48));
+        v0 = _mm256_add_epi16(v0, _mm256_loadu_si256((const __m256i*)(a0 + i)));
+        v1 = _mm256_add_epi16(v1, _mm256_loadu_si256((const __m256i*)(a0 + i + 16)));
+        v2 = _mm256_add_epi16(v2, _mm256_loadu_si256((const __m256i*)(a0 + i + 32)));
+        v3 = _mm256_add_epi16(v3, _mm256_loadu_si256((const __m256i*)(a0 + i + 48)));
+        v0 = _mm256_sub_epi16(v0, _mm256_loadu_si256((const __m256i*)(s0 + i)));
+        v1 = _mm256_sub_epi16(v1, _mm256_loadu_si256((const __m256i*)(s0 + i + 16)));
+        v2 = _mm256_sub_epi16(v2, _mm256_loadu_si256((const __m256i*)(s0 + i + 32)));
+        v3 = _mm256_sub_epi16(v3, _mm256_loadu_si256((const __m256i*)(s0 + i + 48)));
+        _mm256_store_si256((__m256i*)(dst + i), v0);
+        _mm256_store_si256((__m256i*)(dst + i + 16), v1);
+        _mm256_store_si256((__m256i*)(dst + i + 32), v2);
+        _mm256_store_si256((__m256i*)(dst + i + 48), v3);
+    }
+    for (; i < h; i += 16) {
         __m256i v = _mm256_load_si256((const __m256i*)(src + i));
         v = _mm256_add_epi16(v, _mm256_loadu_si256((const __m256i*)(a0 + i)));
         v = _mm256_sub_epi16(v, _mm256_loadu_si256((const __m256i*)(s0 + i)));
@@ -1783,12 +1846,33 @@ inline void accFusedAVX2_11(const int16_t* __restrict src, int16_t* __restrict d
     }
 }
 
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((target("avx2")))
-#endif
+BITCHESS_AVX2_ATTR
 inline void accFusedAVX2_12(const int16_t* __restrict src, int16_t* __restrict dst,
                             const int16_t* __restrict a0, const int16_t* __restrict s0, const int16_t* __restrict s1, int h) {
-    for (int i = 0; i < h; i += 16) {
+    int i = 0;
+    for (; i + 64 <= h; i += 64) {
+        __m256i v0 = _mm256_load_si256((const __m256i*)(src + i));
+        __m256i v1 = _mm256_load_si256((const __m256i*)(src + i + 16));
+        __m256i v2 = _mm256_load_si256((const __m256i*)(src + i + 32));
+        __m256i v3 = _mm256_load_si256((const __m256i*)(src + i + 48));
+        v0 = _mm256_add_epi16(v0, _mm256_loadu_si256((const __m256i*)(a0 + i)));
+        v1 = _mm256_add_epi16(v1, _mm256_loadu_si256((const __m256i*)(a0 + i + 16)));
+        v2 = _mm256_add_epi16(v2, _mm256_loadu_si256((const __m256i*)(a0 + i + 32)));
+        v3 = _mm256_add_epi16(v3, _mm256_loadu_si256((const __m256i*)(a0 + i + 48)));
+        v0 = _mm256_sub_epi16(v0, _mm256_loadu_si256((const __m256i*)(s0 + i)));
+        v1 = _mm256_sub_epi16(v1, _mm256_loadu_si256((const __m256i*)(s0 + i + 16)));
+        v2 = _mm256_sub_epi16(v2, _mm256_loadu_si256((const __m256i*)(s0 + i + 32)));
+        v3 = _mm256_sub_epi16(v3, _mm256_loadu_si256((const __m256i*)(s0 + i + 48)));
+        v0 = _mm256_sub_epi16(v0, _mm256_loadu_si256((const __m256i*)(s1 + i)));
+        v1 = _mm256_sub_epi16(v1, _mm256_loadu_si256((const __m256i*)(s1 + i + 16)));
+        v2 = _mm256_sub_epi16(v2, _mm256_loadu_si256((const __m256i*)(s1 + i + 32)));
+        v3 = _mm256_sub_epi16(v3, _mm256_loadu_si256((const __m256i*)(s1 + i + 48)));
+        _mm256_store_si256((__m256i*)(dst + i), v0);
+        _mm256_store_si256((__m256i*)(dst + i + 16), v1);
+        _mm256_store_si256((__m256i*)(dst + i + 32), v2);
+        _mm256_store_si256((__m256i*)(dst + i + 48), v3);
+    }
+    for (; i < h; i += 16) {
         __m256i v = _mm256_load_si256((const __m256i*)(src + i));
         v = _mm256_add_epi16(v, _mm256_loadu_si256((const __m256i*)(a0 + i)));
         v = _mm256_sub_epi16(v, _mm256_loadu_si256((const __m256i*)(s0 + i)));
@@ -1797,13 +1881,38 @@ inline void accFusedAVX2_12(const int16_t* __restrict src, int16_t* __restrict d
     }
 }
 
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((target("avx2")))
-#endif
+BITCHESS_AVX2_ATTR
 inline void accFusedAVX2_22(const int16_t* __restrict src, int16_t* __restrict dst,
                             const int16_t* __restrict a0, const int16_t* __restrict a1,
                             const int16_t* __restrict s0, const int16_t* __restrict s1, int h) {
-    for (int i = 0; i < h; i += 16) {
+    int i = 0;
+    for (; i + 64 <= h; i += 64) {
+        __m256i v0 = _mm256_load_si256((const __m256i*)(src + i));
+        __m256i v1 = _mm256_load_si256((const __m256i*)(src + i + 16));
+        __m256i v2 = _mm256_load_si256((const __m256i*)(src + i + 32));
+        __m256i v3 = _mm256_load_si256((const __m256i*)(src + i + 48));
+        v0 = _mm256_add_epi16(v0, _mm256_loadu_si256((const __m256i*)(a0 + i)));
+        v1 = _mm256_add_epi16(v1, _mm256_loadu_si256((const __m256i*)(a0 + i + 16)));
+        v2 = _mm256_add_epi16(v2, _mm256_loadu_si256((const __m256i*)(a0 + i + 32)));
+        v3 = _mm256_add_epi16(v3, _mm256_loadu_si256((const __m256i*)(a0 + i + 48)));
+        v0 = _mm256_add_epi16(v0, _mm256_loadu_si256((const __m256i*)(a1 + i)));
+        v1 = _mm256_add_epi16(v1, _mm256_loadu_si256((const __m256i*)(a1 + i + 16)));
+        v2 = _mm256_add_epi16(v2, _mm256_loadu_si256((const __m256i*)(a1 + i + 32)));
+        v3 = _mm256_add_epi16(v3, _mm256_loadu_si256((const __m256i*)(a1 + i + 48)));
+        v0 = _mm256_sub_epi16(v0, _mm256_loadu_si256((const __m256i*)(s0 + i)));
+        v1 = _mm256_sub_epi16(v1, _mm256_loadu_si256((const __m256i*)(s0 + i + 16)));
+        v2 = _mm256_sub_epi16(v2, _mm256_loadu_si256((const __m256i*)(s0 + i + 32)));
+        v3 = _mm256_sub_epi16(v3, _mm256_loadu_si256((const __m256i*)(s0 + i + 48)));
+        v0 = _mm256_sub_epi16(v0, _mm256_loadu_si256((const __m256i*)(s1 + i)));
+        v1 = _mm256_sub_epi16(v1, _mm256_loadu_si256((const __m256i*)(s1 + i + 16)));
+        v2 = _mm256_sub_epi16(v2, _mm256_loadu_si256((const __m256i*)(s1 + i + 32)));
+        v3 = _mm256_sub_epi16(v3, _mm256_loadu_si256((const __m256i*)(s1 + i + 48)));
+        _mm256_store_si256((__m256i*)(dst + i), v0);
+        _mm256_store_si256((__m256i*)(dst + i + 16), v1);
+        _mm256_store_si256((__m256i*)(dst + i + 32), v2);
+        _mm256_store_si256((__m256i*)(dst + i + 48), v3);
+    }
+    for (; i < h; i += 16) {
         __m256i v = _mm256_load_si256((const __m256i*)(src + i));
         v = _mm256_add_epi16(v, _mm256_loadu_si256((const __m256i*)(a0 + i)));
         v = _mm256_add_epi16(v, _mm256_loadu_si256((const __m256i*)(a1 + i)));
@@ -1813,25 +1922,89 @@ inline void accFusedAVX2_22(const int16_t* __restrict src, int16_t* __restrict d
     }
 }
 
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((target("avx2")))
-#endif
+BITCHESS_AVX2_ATTR
 inline void accAddRowAVX2(int16_t* __restrict dst, const int16_t* __restrict row, int h) {
-    for (int i = 0; i < h; i += 16)
+    int i = 0;
+    for (; i + 64 <= h; i += 64) {
+        _mm256_store_si256((__m256i*)(dst + i),      _mm256_add_epi16(_mm256_load_si256((const __m256i*)(dst + i)),      _mm256_loadu_si256((const __m256i*)(row + i))));
+        _mm256_store_si256((__m256i*)(dst + i + 16), _mm256_add_epi16(_mm256_load_si256((const __m256i*)(dst + i + 16)), _mm256_loadu_si256((const __m256i*)(row + i + 16))));
+        _mm256_store_si256((__m256i*)(dst + i + 32), _mm256_add_epi16(_mm256_load_si256((const __m256i*)(dst + i + 32)), _mm256_loadu_si256((const __m256i*)(row + i + 32))));
+        _mm256_store_si256((__m256i*)(dst + i + 48), _mm256_add_epi16(_mm256_load_si256((const __m256i*)(dst + i + 48)), _mm256_loadu_si256((const __m256i*)(row + i + 48))));
+    }
+    for (; i < h; i += 16)
         _mm256_store_si256((__m256i*)(dst + i), _mm256_add_epi16(_mm256_load_si256((const __m256i*)(dst + i)), _mm256_loadu_si256((const __m256i*)(row + i))));
 }
 
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((target("avx2")))
-#endif
+BITCHESS_AVX2_ATTR
 inline void accSubRowAVX2(int16_t* __restrict dst, const int16_t* __restrict row, int h) {
-    for (int i = 0; i < h; i += 16)
+    int i = 0;
+    for (; i + 64 <= h; i += 64) {
+        _mm256_store_si256((__m256i*)(dst + i),      _mm256_sub_epi16(_mm256_load_si256((const __m256i*)(dst + i)),      _mm256_loadu_si256((const __m256i*)(row + i))));
+        _mm256_store_si256((__m256i*)(dst + i + 16), _mm256_sub_epi16(_mm256_load_si256((const __m256i*)(dst + i + 16)), _mm256_loadu_si256((const __m256i*)(row + i + 16))));
+        _mm256_store_si256((__m256i*)(dst + i + 32), _mm256_sub_epi16(_mm256_load_si256((const __m256i*)(dst + i + 32)), _mm256_loadu_si256((const __m256i*)(row + i + 32))));
+        _mm256_store_si256((__m256i*)(dst + i + 48), _mm256_sub_epi16(_mm256_load_si256((const __m256i*)(dst + i + 48)), _mm256_loadu_si256((const __m256i*)(row + i + 48))));
+    }
+    for (; i < h; i += 16)
         _mm256_store_si256((__m256i*)(dst + i), _mm256_sub_epi16(_mm256_load_si256((const __m256i*)(dst + i)), _mm256_loadu_si256((const __m256i*)(row + i))));
 }
 
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((target("avx2")))
-#endif
+BITCHESS_AVX2_ATTR
+inline void accAdd4AVX2(int16_t* __restrict dst, const int16_t* __restrict r0, const int16_t* __restrict r1,
+                        const int16_t* __restrict r2, const int16_t* __restrict r3, int h) {
+    int i = 0;
+    for (; i + 32 <= h; i += 32) {
+        __m256i v0 = _mm256_load_si256((const __m256i*)(dst + i));
+        __m256i v1 = _mm256_load_si256((const __m256i*)(dst + i + 16));
+        v0 = _mm256_add_epi16(v0, _mm256_loadu_si256((const __m256i*)(r0 + i)));
+        v1 = _mm256_add_epi16(v1, _mm256_loadu_si256((const __m256i*)(r0 + i + 16)));
+        v0 = _mm256_add_epi16(v0, _mm256_loadu_si256((const __m256i*)(r1 + i)));
+        v1 = _mm256_add_epi16(v1, _mm256_loadu_si256((const __m256i*)(r1 + i + 16)));
+        v0 = _mm256_add_epi16(v0, _mm256_loadu_si256((const __m256i*)(r2 + i)));
+        v1 = _mm256_add_epi16(v1, _mm256_loadu_si256((const __m256i*)(r2 + i + 16)));
+        v0 = _mm256_add_epi16(v0, _mm256_loadu_si256((const __m256i*)(r3 + i)));
+        v1 = _mm256_add_epi16(v1, _mm256_loadu_si256((const __m256i*)(r3 + i + 16)));
+        _mm256_store_si256((__m256i*)(dst + i), v0);
+        _mm256_store_si256((__m256i*)(dst + i + 16), v1);
+    }
+    for (; i < h; i += 16) {
+        __m256i v = _mm256_load_si256((const __m256i*)(dst + i));
+        v = _mm256_add_epi16(v, _mm256_loadu_si256((const __m256i*)(r0 + i)));
+        v = _mm256_add_epi16(v, _mm256_loadu_si256((const __m256i*)(r1 + i)));
+        v = _mm256_add_epi16(v, _mm256_loadu_si256((const __m256i*)(r2 + i)));
+        v = _mm256_add_epi16(v, _mm256_loadu_si256((const __m256i*)(r3 + i)));
+        _mm256_store_si256((__m256i*)(dst + i), v);
+    }
+}
+
+BITCHESS_AVX2_ATTR
+inline void accSub4AVX2(int16_t* __restrict dst, const int16_t* __restrict r0, const int16_t* __restrict r1,
+                        const int16_t* __restrict r2, const int16_t* __restrict r3, int h) {
+    int i = 0;
+    for (; i + 32 <= h; i += 32) {
+        __m256i v0 = _mm256_load_si256((const __m256i*)(dst + i));
+        __m256i v1 = _mm256_load_si256((const __m256i*)(dst + i + 16));
+        v0 = _mm256_sub_epi16(v0, _mm256_loadu_si256((const __m256i*)(r0 + i)));
+        v1 = _mm256_sub_epi16(v1, _mm256_loadu_si256((const __m256i*)(r0 + i + 16)));
+        v0 = _mm256_sub_epi16(v0, _mm256_loadu_si256((const __m256i*)(r1 + i)));
+        v1 = _mm256_sub_epi16(v1, _mm256_loadu_si256((const __m256i*)(r1 + i + 16)));
+        v0 = _mm256_sub_epi16(v0, _mm256_loadu_si256((const __m256i*)(r2 + i)));
+        v1 = _mm256_sub_epi16(v1, _mm256_loadu_si256((const __m256i*)(r2 + i + 16)));
+        v0 = _mm256_sub_epi16(v0, _mm256_loadu_si256((const __m256i*)(r3 + i)));
+        v1 = _mm256_sub_epi16(v1, _mm256_loadu_si256((const __m256i*)(r3 + i + 16)));
+        _mm256_store_si256((__m256i*)(dst + i), v0);
+        _mm256_store_si256((__m256i*)(dst + i + 16), v1);
+    }
+    for (; i < h; i += 16) {
+        __m256i v = _mm256_load_si256((const __m256i*)(dst + i));
+        v = _mm256_sub_epi16(v, _mm256_loadu_si256((const __m256i*)(r0 + i)));
+        v = _mm256_sub_epi16(v, _mm256_loadu_si256((const __m256i*)(r1 + i)));
+        v = _mm256_sub_epi16(v, _mm256_loadu_si256((const __m256i*)(r2 + i)));
+        v = _mm256_sub_epi16(v, _mm256_loadu_si256((const __m256i*)(r3 + i)));
+        _mm256_store_si256((__m256i*)(dst + i), v);
+    }
+}
+
+BITCHESS_AVX2_ATTR
 inline void accSubCopyAVX2(const int16_t* __restrict src, int16_t* __restrict dst, const int16_t* __restrict s0, int h) {
     for (int i = 0; i < h; i += 16)
         _mm256_store_si256((__m256i*)(dst + i), _mm256_sub_epi16(_mm256_load_si256((const __m256i*)(src + i)), _mm256_loadu_si256((const __m256i*)(s0 + i))));
@@ -1923,8 +2096,8 @@ inline int bucketedOut(const int16_t* __restrict us, const int16_t* __restrict t
     int64_t sum = 0;
 #if defined(__x86_64__) || defined(_M_X64)
     if (n.simdOutSafe) {
-        sum = g_hasAVX2 ? (int64_t)bucketedDotAVX2(us, them, weights, weights + h, h)
-                        : (int64_t)bucketedDotSSE2(us, them, weights, weights + h, h);
+        sum = BITCHESS_HAS_AVX2 ? (int64_t)bucketedDotAVX2(us, them, weights, weights + h, h)
+                                : (int64_t)bucketedDotSSE2(us, them, weights, weights + h, h);
     } else
 #endif
     {
@@ -1940,23 +2113,14 @@ inline int bucketedOut(const int16_t* __restrict us, const int16_t* __restrict t
 }
 
 int bucketedNNUEEval(const Board& b, const BucketedNNUE& n) {
-    static constexpr int kingBucketTable[32] = {
-        0, 1, 2, 3, 4, 4, 5, 5,
-        6, 6, 7, 7, 6, 6, 7, 7,
-        6, 6, 7, 7, 6, 6, 7, 7,
-        6, 6, 7, 7, 6, 6, 7, 7
-    };
     const int h = n.h;
     alignas(64) int32_t acc[2 * NN_MAXH];
     for (int persp = 0; persp < 2; persp++)
         std::copy(n.b1.begin(), n.b1.end(), acc + (size_t)persp * h);
 
     for (int persp = 0; persp < 2; persp++) {
-        int kingSq = lsb(b.pc[persp][KING]);
-        if (persp == BLACK) kingSq ^= 56;
-        const bool mirrorFiles = (kingSq & 7) >= 4;
-        if (mirrorFiles) kingSq ^= 7;
-        const int bucket = kingBucketTable[(kingSq / 8) * 4 + (kingSq & 7)];
+        int bucket; bool mirrorFiles;
+        kingBucketInfo(b, persp, bucket, mirrorFiles, n.kingBuckets);
         int32_t* __restrict av = acc + (size_t)persp * h;
         for (int color = 0; color < 2; color++)
             for (int piece = 0; piece < 6; piece++) {
@@ -2044,7 +2208,10 @@ int nnue768Eval(const Board& b) {
 // The accumulators are NOT stored in Board (that made every copy-make bigger). They live on a per-ply stack in
 // Search and are computed lazily: only when a node really needs an evaluation, and then incrementally from the
 // parent's accumulator (parent board + move), falling back to a full refresh.
-struct Acc { alignas(64) int16_t v[2][NN_MAXH]; };
+struct alignas(64) Acc {
+    int16_t v[2][NN_MAXH];
+    int16_t pad[32];  // stagger by 64B to avoid 4KB L1D cache-set aliasing between adjacent plies
+};
 inline int nnIdx(int c, int p, int sq, int persp) {
     return ((c == persp ? 0 : 1) * 6 + p) * 64 + (persp == WHITE ? sq : (sq ^ 56));
 }
@@ -2142,7 +2309,7 @@ void bucketedCopyAndApplyPersp(const BucketedNNUE& n, const int16_t* __restrict 
     for (int k = 0; k < na; k++) ar[k] = w1 + bucketedIdx(bucket, mirror, addSide[k], addP[k], addS[k], persp) * h;
     for (int k = 0; k < ns; k++) sr[k] = w1 + bucketedIdx(bucket, mirror, subSide[k], subP[k], subS[k], persp) * h;
 #if defined(__x86_64__) || defined(_M_X64)
-    if (g_hasAVX2 && (h % 16 == 0)) {
+    if (BITCHESS_HAS_AVX2 && (h % 16 == 0)) {
         if (na == 1 && ns == 1) accFusedAVX2_11(s, d, ar[0], sr[0], h);
         else if (na == 1 && ns == 2) accFusedAVX2_12(s, d, ar[0], sr[0], sr[1], h);
         else accFusedAVX2_22(s, d, ar[0], ar[1], sr[0], sr[1], h);
@@ -2519,7 +2686,7 @@ template <class T> inline void updateHist(T& h, int bonus) { h = (T)(h + bonus -
 std::atomic<bool> g_helperStop{false};
 std::atomic<U64> g_helperNodes{0};
 
-struct Search {
+struct alignas(64) Search {
     U64 nodes = 0, nodeLimit = ~0ULL;
     bool stopped = false, verbose = true, isHelper = false;
     bool rootVerification = false, rootVerified = false;
@@ -2552,7 +2719,7 @@ struct Search {
     TT ownTT;
     TT* tt = &ownTT;        // helpers point this at the main search's table
     Move killers[MAX_PLY + 2][2];
-    int hist[2][64][64];
+    int16_t hist[2][64][64];
     int16_t contHist[6][64][6][64];  // [prev piece][prev to][piece][to]
     int16_t capHist[6][64][6];       // [piece][to][victim]
     int16_t corrHist[2][16384];      // eval correction in 1/16 cp: [side to move][pawn-structure hash]
@@ -2575,8 +2742,6 @@ struct Search {
     int pvLen[MAX_PLY + 2];
     Move iterBest, pvMove;
     struct AccNode {
-        Acc acc;
-        Acc acc2;
         const Board* bd = nullptr;
         Move mv;
         bool isNull = false, valid = false;
@@ -2586,14 +2751,16 @@ struct Search {
         bool b2Valid[2] = {false, false};
         uint32_t b2Gen[2] = {0, 0};
     };
-    AccNode ast[MAX_PLY + 8];  // lazily-built accumulator per ply
+    AccNode ast[MAX_PLY + 8];       // compact per-ply accumulator metadata
+    Acc accStack[MAX_PLY + 8];      // primary NNUE accumulator stack
+    Acc acc2Stack[MAX_PLY + 8];     // secondary NNUE accumulator stack (cold in single-net mode)
     struct FinnyEntry {
         alignas(64) int16_t v[NN_MAXH];
         U64 pc[2][6] = {};
         uint32_t gen = 0;
     };
-    FinnyEntry finny[2][2][NN_BUCKETS];
-    FinnyEntry finny2[2][2][NN_BUCKETS];
+    FinnyEntry finny[2][2][NN_MAX_BUCKETS];
+    FinnyEntry finny2[2][2][NN_MAX_BUCKETS];
     struct HKPFinnyEntry {
         alignas(64) int16_t v[256];
         U64 pc[2][5] = {};
@@ -2635,14 +2802,14 @@ struct Search {
         if (ply > 0 && ast[ply - 1].bd) {
             ensureAcc(ply - 1, *ast[ply - 1].bd);
             const AccNode& p = ast[ply - 1];
-            if (n.isNull) accCopy(p.acc, n.acc);
-            else accCopyAndApply(p.acc, n.acc, *p.bd, n.mv);  // fused copy + delta, single pass
+            if (n.isNull) accCopy(accStack[ply - 1], accStack[ply]);
+            else accCopyAndApply(accStack[ply - 1], accStack[ply], *p.bd, n.mv);  // fused copy + delta, single pass
         } else {
-            accRefresh(n.acc, b);
+            accRefresh(accStack[ply], b);
         }
         n.valid = true; n.gen = g_nnGen;
     }
-    void finnyRefreshPersp(FinnyEntry (&cache)[2][2][NN_BUCKETS], const BucketedNNUE& n,
+    void finnyRefreshPersp(FinnyEntry (&cache)[2][2][NN_MAX_BUCKETS], const BucketedNNUE& n,
                            int16_t* __restrict dst, const Board& b, int bucket, bool mirror, int persp) {
         const int h = n.h;
         FinnyEntry& fe = cache[persp][mirror ? 1 : 0][bucket];
@@ -2652,6 +2819,9 @@ struct Search {
             fe.gen = g_nnGen;
         }
         const int16_t* w1 = n.w1.data();
+        const int16_t* addRows[32];
+        const int16_t* subRows[32];
+        int nAdd = 0, nSub = 0;
         for (int color = 0; color < 2; color++) {
             for (int piece = 0; piece < 6; piece++) {
                 const U64 curBB = b.pc[color][piece];
@@ -2661,42 +2831,50 @@ struct Search {
                 U64 removed = oldBB & ~curBB;
                 while (added) {
                     const int sq = popLsb(added);
-                    const int16_t* __restrict row = w1 + bucketedIdx(bucket, mirror, color, piece, sq, persp) * h;
-#if defined(__x86_64__) || defined(_M_X64)
-                    if (g_hasAVX2 && (h % 16 == 0)) accAddRowAVX2(fe.v, row, h);
-                    else
-#endif
-                        for (int i = 0; i < h; i++) fe.v[i] = (int16_t)(fe.v[i] + row[i]);
+                    addRows[nAdd++] = w1 + bucketedIdx(bucket, mirror, color, piece, sq, persp) * h;
                 }
                 while (removed) {
                     const int sq = popLsb(removed);
-                    const int16_t* __restrict row = w1 + bucketedIdx(bucket, mirror, color, piece, sq, persp) * h;
-#if defined(__x86_64__) || defined(_M_X64)
-                    if (g_hasAVX2 && (h % 16 == 0)) accSubRowAVX2(fe.v, row, h);
-                    else
-#endif
-                        for (int i = 0; i < h; i++) fe.v[i] = (int16_t)(fe.v[i] - row[i]);
+                    subRows[nSub++] = w1 + bucketedIdx(bucket, mirror, color, piece, sq, persp) * h;
                 }
                 fe.pc[color][piece] = curBB;
             }
+        }
+#if defined(__x86_64__) || defined(_M_X64)
+        if (BITCHESS_HAS_AVX2 && (h % 16 == 0)) {
+            int k = 0;
+            for (; k + 4 <= nAdd; k += 4)
+                accAdd4AVX2(fe.v, addRows[k], addRows[k + 1], addRows[k + 2], addRows[k + 3], h);
+            for (; k < nAdd; k++) accAddRowAVX2(fe.v, addRows[k], h);
+            k = 0;
+            for (; k + 4 <= nSub; k += 4)
+                accSub4AVX2(fe.v, subRows[k], subRows[k + 1], subRows[k + 2], subRows[k + 3], h);
+            for (; k < nSub; k++) accSubRowAVX2(fe.v, subRows[k], h);
+        } else
+#endif
+        {
+            for (int k = 0; k < nAdd; k++)
+                for (int i = 0; i < h; i++) fe.v[i] = (int16_t)(fe.v[i] + addRows[k][i]);
+            for (int k = 0; k < nSub; k++)
+                for (int i = 0; i < h; i++) fe.v[i] = (int16_t)(fe.v[i] - subRows[k][i]);
         }
         std::memcpy(dst, fe.v, (size_t)h * sizeof(int16_t));
     }
 
     void ensureBucketedPersp(int ply, const Board& b, int persp, const BucketedNNUE& net,
-                             FinnyEntry (&cache)[2][2][NN_BUCKETS], bool second) {
+                             FinnyEntry (&cache)[2][2][NN_MAX_BUCKETS], bool second) {
         AccNode& target = ast[ply];
         bool& targetValid = second ? target.b2Valid[persp] : target.bValid[persp];
         uint32_t& targetGen = second ? target.b2Gen[persp] : target.bGen[persp];
         if (targetValid && targetGen == g_nnGen) return;
         int bucket; bool mirror;
-        kingBucketInfo(b, persp, bucket, mirror);
+        kingBucketInfo(b, persp, bucket, mirror, net.kingBuckets);
         int start = ply;
         while (start > 0 && ast[start - 1].bd != nullptr) {
             const Board& par = *ast[start - 1].bd;
             if (!ast[start].isNull && par.stm == persp && par.mb[ast[start].mv.from] == KING) {
                 int pBucket; bool pMirror;
-                kingBucketInfo(par, persp, pBucket, pMirror);
+                kingBucketInfo(par, persp, pBucket, pMirror, net.kingBuckets);
                 if (pBucket != bucket || pMirror != mirror) break;
             }
             start--;
@@ -2708,7 +2886,7 @@ struct Search {
         const uint32_t startGen = second ? ast[start].b2Gen[persp] : ast[start].bGen[persp];
         if (!(startValid && startGen == g_nnGen)) {
             const Board& sb = (start == ply) ? b : *ast[start].bd;
-            Acc& startAcc = second ? ast[start].acc2 : ast[start].acc;
+            Acc& startAcc = second ? acc2Stack[start] : accStack[start];
             finnyRefreshPersp(cache, net, startAcc.v[persp], sb, bucket, mirror, persp);
             bool& valid = second ? ast[start].b2Valid[persp] : ast[start].bValid[persp];
             uint32_t& gen = second ? ast[start].b2Gen[persp] : ast[start].bGen[persp];
@@ -2717,8 +2895,8 @@ struct Search {
         }
         const size_t bytes = (size_t)net.h * sizeof(int16_t);
         for (int k = start + 1; k <= ply; k++) {
-            Acc& childAcc = second ? ast[k].acc2 : ast[k].acc;
-            Acc& parentAcc = second ? ast[k - 1].acc2 : ast[k - 1].acc;
+            Acc& childAcc = second ? acc2Stack[k] : accStack[k];
+            Acc& parentAcc = second ? acc2Stack[k - 1] : accStack[k - 1];
             if (ast[k].isNull) {
                 std::memcpy(childAcc.v[persp], parentAcc.v[persp], bytes);
             } else {
@@ -2786,16 +2964,16 @@ struct Search {
         }
         if (!(ast[start].bValid[persp] && ast[start].bGen[persp] == g_nnGen)) {
             const Board& sb = (start == ply) ? b : *ast[start].bd;
-            finnyRefreshHKP(ast[start].acc.v[persp], sb, ksqO, persp);
+            finnyRefreshHKP(accStack[start].v[persp], sb, ksqO, persp);
             ast[start].bValid[persp] = true;
             ast[start].bGen[persp] = g_nnGen;
         }
         constexpr size_t bytes = 256 * sizeof(int16_t);
         for (int k = start + 1; k <= ply; k++) {
             if (ast[k].isNull) {
-                std::memcpy(ast[k].acc.v[persp], ast[k - 1].acc.v[persp], bytes);
+                std::memcpy(accStack[k].v[persp], accStack[k - 1].v[persp], bytes);
             } else {
-                hkpCopyAndApplyPersp(ast[k - 1].acc.v[persp], ast[k].acc.v[persp],
+                hkpCopyAndApplyPersp(accStack[k - 1].v[persp], accStack[k].v[persp],
                                      *ast[k - 1].bd, ast[k].mv, ksqO, persp);
             }
             ast[k].bValid[persp] = true;
@@ -2814,7 +2992,7 @@ struct Search {
         if (g_useHKP64) {
             ensureHKPPersp(ply, b, WHITE);
             ensureHKPPersp(ply, b, BLACK);
-            nnueScore = hkp64Out(ast[ply].acc.v[b.stm], ast[ply].acc.v[b.stm ^ 1]);
+            nnueScore = hkp64Out(accStack[ply].v[b.stm], accStack[ply].v[b.stm ^ 1]);
 #ifdef NNUE_CHECK
             const int ref = nnueEvalFull(b);
             if (nnueScore != ref) {
@@ -2827,13 +3005,13 @@ struct Search {
         } else if (g_useBucketedNNUE) {
             ensureBucketedPersp(ply, b, WHITE, g_bucketedNNUE, finny, false);
             ensureBucketedPersp(ply, b, BLACK, g_bucketedNNUE, finny, false);
-            const int primary = bucketedOut(ast[ply].acc.v[b.stm],
-                                            ast[ply].acc.v[b.stm ^ 1], b, g_bucketedNNUE);
+            const int primary = bucketedOut(accStack[ply].v[b.stm],
+                                            accStack[ply].v[b.stm ^ 1], b, g_bucketedNNUE);
             if (g_useBucketedNNUE2) {
                 ensureBucketedPersp(ply, b, WHITE, g_bucketedNNUE2, finny2, true);
                 ensureBucketedPersp(ply, b, BLACK, g_bucketedNNUE2, finny2, true);
-                const int secondary = bucketedOut(ast[ply].acc2.v[b.stm],
-                                                  ast[ply].acc2.v[b.stm ^ 1], b, g_bucketedNNUE2);
+                const int secondary = bucketedOut(acc2Stack[ply].v[b.stm],
+                                                  acc2Stack[ply].v[b.stm ^ 1], b, g_bucketedNNUE2);
                 nnueScore = averageNNUE(primary, secondary);
             } else {
                 nnueScore = primary;
@@ -2848,12 +3026,12 @@ struct Search {
         } else {
             ensureAcc(ply, b);
 #ifdef NNUE_CHECK
-            if (nnueOut(ast[ply].acc.v[b.stm], ast[ply].acc.v[b.stm ^ 1]) != nnueEvalFull(b)) {
+            if (nnueOut(accStack[ply].v[b.stm], accStack[ply].v[b.stm ^ 1]) != nnueEvalFull(b)) {
                 std::cerr << "NNUE MISMATCH at ply " << ply << "\n";
                 std::abort();
             }
 #endif
-            nnueScore = nnueOut(ast[ply].acc.v[b.stm], ast[ply].acc.v[b.stm ^ 1]);
+            nnueScore = nnueOut(accStack[ply].v[b.stm], accStack[ply].v[b.stm ^ 1]);
         }
         int sc = nnueScore;
         if (g_useHKP64 && g_hkpMatAnchor > 0) {
@@ -2989,7 +3167,7 @@ struct Search {
     }
 
     void clearHeuristics() {
-        std::fill(&hist[0][0][0], &hist[0][0][0] + 2 * 64 * 64, 0);
+        std::fill(&hist[0][0][0], &hist[0][0][0] + 2 * 64 * 64, (int16_t)0);
         std::fill(&contHist[0][0][0][0], &contHist[0][0][0][0] + 6 * 64 * 6 * 64, (int16_t)0);
         std::fill(&capHist[0][0][0], &capHist[0][0][0] + 6 * 64 * 6, (int16_t)0);
         for (auto& row : counter) for (auto& mv : row) mv = Move();
@@ -3058,21 +3236,23 @@ struct Search {
 
     // Quiescence: captures/promotions at all qplies, plus non-losing quiet checks when verifying Razoring (`verifyChecks`)
     // so Queen/Rook sacrifices leading to quiet checkmates (e.g. 1.Qb8+! Nxb8 2.Rd8#) are never razored away at depth 1-3!
-    int qsearch(const Board& b, int alpha, int beta, int ply, bool verifyChecks = false) {
+    int qsearch(const Board& b, int alpha, int beta, int ply, bool verifyChecks = false, bool knownNotCheck = false) {
         pvLen[ply] = ply;
         ast[ply].bd = &b;
         if ((nodes++ & 1023) == 0) checkTime();
         if (stopped) return 0;
-        const bool check = b.inCheck(b.stm);
-        if (ply > 0) {
-            if (isRepetition(b)) return drawScore(b);
-            if (b.half >= 100) {
-                if (!check) return drawScore(b);
-                MoveList lm; b.genLegal(lm);
-                return lm.n == 0 ? -MATE + ply : drawScore(b);
+        const bool check = knownNotCheck ? false : b.inCheck(b.stm);
+        if (!knownNotCheck) {
+            if (ply > 0) {
+                if (isRepetition(b)) return drawScore(b);
+                if (b.half >= 100) {
+                    if (!check) return drawScore(b);
+                    MoveList lm; b.genLegal(lm);
+                    return lm.n == 0 ? -MATE + ply : drawScore(b);
+                }
             }
+            if (insufficientMaterial(b)) return drawScore(b);
         }
-        if (insufficientMaterial(b)) return drawScore(b);
         if (ply >= MAX_PLY) {
             MoveList legal;
             b.genLegal(legal);
@@ -3181,10 +3361,9 @@ struct Search {
             if (popcount(b.all) <= 10) {
                 MoveList allMoves;
                 b.genPseudo(allMoves);
-                const Board::PinCheckInfo pci = b.computePinInfo();
                 bool anyLegal = false;
                 for (int k = 0; k < allMoves.n; k++) {
-                    if (b.isLegal(allMoves.m[k], pci)) { anyLegal = true; break; }
+                    if (b.isLegal(allMoves.m[k], ci)) { anyLegal = true; break; }
                 }
                 if (!anyLegal) return drawScore(b);
             }
@@ -3228,7 +3407,7 @@ struct Search {
             if (alpha >= beta) return alpha;
         }
         if (check) depth++;  // check extension
-        if (depth <= 0) return qsearch(b, alpha, beta, ply);
+        if (depth <= 0) return qsearch(b, alpha, beta, ply, false, true);
 
         const int alphaOrig = alpha;
         const bool isPv = beta - alpha > 1;
@@ -3293,7 +3472,7 @@ struct Search {
             if (!hasExcl && depth <= 3 && staticEval + 150 + 250 * depth <= alpha) {
                 const int oppKsq = lsb(b.pc[b.stm ^ 1][KING]);
                 const bool kingBoxed = (depth == 1) && popcount(kingAtt[oppKsq] & ~b.occ[b.stm ^ 1]) <= 3;
-                const int rScore = qsearch(b, alpha, alpha + 1, ply, kingBoxed);
+                const int rScore = qsearch(b, alpha, alpha + 1, ply, kingBoxed, true);
                 if (stopped) return 0;
                 if (rScore <= alpha) return rScore;
             }
@@ -3639,7 +3818,7 @@ struct Search {
         completedRootScores.clear();
         if (!isHelper) lastInfoLine.clear();
         if (g_feat & 16) {  // keep what was learned earlier in the game, but age it
-            for (int* p = &hist[0][0][0]; p != &hist[0][0][0] + 2 * 64 * 64; ++p) *p /= 2;
+            for (int16_t* p = &hist[0][0][0]; p != &hist[0][0][0] + 2 * 64 * 64; ++p) *p /= 2;
             for (int16_t* p = &contHist[0][0][0][0]; p != &contHist[0][0][0][0] + 6 * 64 * 6 * 64; ++p) *p /= 2;
             for (int16_t* p = &capHist[0][0][0]; p != &capHist[0][0][0] + 6 * 64 * 6; ++p) *p /= 2;
         } else {
@@ -4452,10 +4631,10 @@ std::string boardFen(const Board& b) {
     }
     s += b.stm == WHITE ? " w " : " b ";
     std::string c;
-    if (b.castling & WK) c += (g_chess960 ? char('A' + (b.castleRook[WHITE][0] & 7)) : 'K');
-    if (b.castling & WQ) c += (g_chess960 ? char('A' + (b.castleRook[WHITE][1] & 7)) : 'Q');
-    if (b.castling & BK) c += (g_chess960 ? char('a' + (b.castleRook[BLACK][0] & 7)) : 'k');
-    if (b.castling & BQ) c += (g_chess960 ? char('a' + (b.castleRook[BLACK][1] & 7)) : 'q');
+    if (b.castling & WK) c += (g_chess960 ? char('A' + (g_castle.rook[WHITE][0] & 7)) : 'K');
+    if (b.castling & WQ) c += (g_chess960 ? char('A' + (g_castle.rook[WHITE][1] & 7)) : 'Q');
+    if (b.castling & BK) c += (g_chess960 ? char('a' + (g_castle.rook[BLACK][0] & 7)) : 'k');
+    if (b.castling & BQ) c += (g_chess960 ? char('a' + (g_castle.rook[BLACK][1] & 7)) : 'q');
     s += c.empty() ? "-" : c;
     s += ' ';
     if (b.ep >= 0) { s += char('a' + b.ep % 8); s += char('1' + b.ep / 8); } else s += '-';
@@ -4612,8 +4791,6 @@ int main(int argc, char** argv) {
             "models/nnue_v4_h768.bin",
             dir + "nnue_v4_h768.bin",
             "nnue_v4_h768.bin",
-            dir + "nnue.bin",
-            "nnue.bin",
         };
         for (const auto& c : candidates) {
             if (!c.empty() && loadNNUE(c)) break;
@@ -4622,6 +4799,12 @@ int main(int argc, char** argv) {
 #ifdef EMBED_NNUE
             loadEmbeddedNNUE();
 #endif
+        }
+        if (!g_useNNUE) {
+            const std::string legacy[] = { dir + "nnue.bin", "nnue.bin" };
+            for (const auto& c : legacy) {
+                if (!c.empty() && loadNNUE(c)) break;
+            }
         }
         if (g_scars.empty() && !dir.empty() && std::filesystem::exists(dir + "scars.txt")) {
             loadScarFile(dir + "scars.txt");
