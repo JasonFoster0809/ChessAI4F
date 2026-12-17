@@ -3917,6 +3917,8 @@ struct Search {
                 else if (scoreSwing > 30) scale *= 1.0 + std::min(scoreSwing - 20, 50) / 150.0;
                 const bool queensOnBoard = (root.pc[WHITE][QUEEN] | root.pc[BLACK][QUEEN]) != 0;
                 if (!queensOnBoard && stability >= 4 && frac > 0.88 && scoreSwing <= 8) scale *= 0.88;
+                // Don't burn clock when already clearly winning (+4.00+) with a stable move.
+                if (lastScore >= 400 && stability >= 2 && frac > 0.75 && scoreDrop <= 15) scale *= 0.75;
                 // Commitment / Cliff Guard: if the engine just switched to an irreversible pawn move or sacrifice
                 // on this iteration (stability == 0), invest extra soft time to verify 1 deeper ply against refutations.
                 if (stability == 0 && d >= 7 &&
@@ -3924,6 +3926,7 @@ struct Search {
                     scale *= 1.20;
                 }
                 soft = softMs * scale;
+                if (hardMs < 20000.0) soft = std::min(soft, hardMs * 0.55);
             }
             if (wasPonder && soft < 1e17) {
                 const double realMs = clockElapsedMs();
@@ -4242,11 +4245,11 @@ void uciLoop() {
             if (movetime >= 0) {
                 soft = hard = std::max(1.0, movetime - 10);
             } else if (myTime >= 0) {
+                const int pieces = popcount(board.all);
                 const double reserve = std::min(65.0, std::max(myTime * 0.05, std::min(myTime * 0.40, 55.0)));
                 const double safeTime = std::max(1.0, myTime - reserve);
                 if (inc > 0) {
                     // Spend more time in Blitz/Rapid/Classical when clock is healthy, while keeping a reserve for long games & low clock.
-                    const int pieces = popcount(board.all);
                     const bool healthyClock = (safeTime > 15000.0);
                     const bool longIncGame = (safeTime > 30000.0 && inc >= 1000.0);
                     const double movesLeft = movestogo > 0 ? movestogo + 1.0 :
@@ -4269,6 +4272,10 @@ void uciLoop() {
                         soft = opt * 0.4;
                         hard = std::max(1.0, std::min(opt * 2.5, safeTime * 0.35));
                     }
+                }
+                if (pieces >= 6 && pieces <= 14 && safeTime > 25000.0) {
+                    soft = std::min(safeTime * 0.28, soft * 1.20);
+                    hard = std::min(safeTime * 0.38, std::max(soft, hard * 1.15));
                 }
             }
             searcher.nodeLimit = nodeLim > 0 ? (U64)nodeLim : ~0ULL;
