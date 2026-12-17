@@ -2915,10 +2915,10 @@ struct Search {
         // - When not yet ahead or behind (rootEval <= 50), boost attacking/activity pressure (up to 16 cp).
         // - Between +1.50 and +3.00, smoothly taper aggression down; above +3.00, drop aggression to 0 to convert cleanly.
         const int rootEval = (b.stm == rootColor) ? sc : -sc;
-        if (g_aggression > 0 && rootEval > -600 && rootEval < 180) {
-            const int effAggr = (rootEval <= 50) ? (g_aggression * 5) / 4
-                              : (rootEval < 80)  ? g_aggression
-                                                 : (g_aggression * (180 - rootEval)) / 100;
+        if (g_aggression > 0 && rootEval > -600 && rootEval < 100) {
+            const int effAggr = (rootEval <= 30) ? g_aggression
+                              : (rootEval < 60)  ? (g_aggression * 3) / 4
+                                                 : (g_aggression * (100 - rootEval)) / 40;
             const int us = rootColor, them = us ^ 1;
             const int wk = lsb(b.pc[us][KING]), ek = lsb(b.pc[them][KING]);
             const int wf = wk & 7, ef = ek & 7;
@@ -2963,8 +2963,8 @@ struct Search {
                 sc += (sc > 0) ? mop : -mop;
             }
         }
-        // Earlier smooth fifty-move Conversion Ratchet: discourage aimless shuffling after 9 reversible full moves.
-        if (b.half > 18) sc = sc * (118 - std::min(b.half, 100)) / 100;
+        // Smooth Stockfish-style fifty-move dampening without an abrupt cliff at half == 18.
+        if (b.half > 0) sc = sc * (200 - std::min(b.half, 100)) / 200;
         return sc;
     }
     void setChild(int ply, const Move& m, bool isNull) {  // describe how ply+1 follows from ply
@@ -3167,6 +3167,7 @@ struct Search {
                 c.make(m);
                 if (g_feat & 8) tt->prefetch(c.key);
                 setChild(ply, m, false);
+                mvPiece[ply] = b.mb[m.from]; mvTo[ply] = m.to;
                 keys.push_back(c.key);
                 int score = -qsearch(c, -beta, -alpha, ply + 1, false);
                 keys.pop_back();
@@ -3254,17 +3255,20 @@ struct Search {
         // blessed losses are draws at half == 0 because the 50-move rule is reached before the zeroing move.
         // On PV nodes, we also return immediately on tablebase draws so the PV never hallucinates a +2.50 NNUE score
         // after trading the last pawn into a dead-drawn 5-piece Syzygy endgame!
-        if (!hasExcl && ply > 0 && b.half == 0 && b.castling == 0 && b.ep < 0 && syzygyInRange(b)) {
+        if (!hasExcl && ply > 0 && (b.half == 0 || depth >= 2) && b.castling == 0 && b.ep < 0 && syzygyInRange(b)) {
             const unsigned wdl = probeSyzygyWdl(b);
             if (wdl != TB_RESULT_FAILED) {
-                if (!isPv) {
-                    const int tbScore = wdl == TB_WIN  ?  MATE - MAX_PLY - ply
-                                      : wdl == TB_LOSS ? -MATE + MAX_PLY + ply
-                                                       : drawScore(b);
-                    tt->store(b.key, Move(), toTT(tbScore, ply), std::min(depth + 6, 100), TT_EXACT);
-                    return tbScore;
-                } else if (wdl != TB_WIN && wdl != TB_LOSS) {
-                    return drawScore(b);
+                const bool isTbDraw = (wdl != TB_WIN && wdl != TB_LOSS);
+                if (b.half == 0 || isTbDraw) {
+                    if (!isPv) {
+                        const int tbScore = wdl == TB_WIN  ?  MATE - MAX_PLY - ply
+                                          : wdl == TB_LOSS ? -MATE + MAX_PLY + ply
+                                                           : drawScore(b);
+                        tt->store(b.key, Move(), toTT(tbScore, ply), std::min(depth + 6, 100), TT_EXACT);
+                        return tbScore;
+                    } else if (isTbDraw) {
+                        return drawScore(b);
+                    }
                 }
             }
         }
@@ -3436,6 +3440,8 @@ struct Search {
             const bool capture = m.flags & (F_CAPTURE | F_EP);
             const bool givesCheck = b.givesCheck(m, ci);
             const int mover = b.mb[m.from];
+            const int toRank = (b.stm == WHITE) ? (m.to >> 3) : (7 - (m.to >> 3));
+            const bool passedPush = (mover == PAWN && toRank >= 5 && !(passedMask[b.stm][m.to] & b.pc[b.stm ^ 1][PAWN]));
             int hs = 0;  // history score of a quiet move
             if (quiet) {
                 hs = hist[b.stm][m.from][m.to];
@@ -3446,7 +3452,7 @@ struct Search {
 
             // Shallow-depth pruning (runs BEFORE Board copy-make!).
             if (!isPv && !check && legal > 1 && best > -(MATE - MAX_PLY)) {
-                if (quiet && !givesCheck) {
+                if (quiet && !givesCheck && !passedPush) {
                     if (depth <= 4 && legal >= ((g_feat & 1) ? (improving ? 6 : 3) : 4) + depth * depth) continue;  // late move pruning
                     if (depth <= 4 && pruneEval + 90 + (improving ? 105 : 75) * depth + hs / 64 <= alpha) continue;   // history & improving-aware futility
                     if ((g_feat & 128) && depth <= 4 && hs < -1800 * depth) continue;     // history pruning
@@ -3501,6 +3507,7 @@ struct Search {
                         if (g_feat & 2) r1024 -= std::max(-2048, std::min(2048, hs / 4));
                         if ((g_feat & 512) && cutNode) r1024 += 1024;
                         if (sameMove(m, killers[ply][0]) || sameMove(m, killers[ply][1]) || (hasCm && sameMove(m, cmv))) r1024 -= 1024;
+                        if (passedPush) r1024 -= 1024;
                         if (mover != PAWN && mover != KING && (enemyPawnAtt & bit(m.from)) && !(enemyPawnAtt & bit(m.to))) r1024 -= 1024;
                         // Asymmetric passed-pawn contest guard: catch Rook/Queen/blockader replies to rank 6/7 passed-pawn pushes (e.g. 60...Ra5 vs 60.a6).
                         if (mover != PAWN && mover != KING && prev && b.mb[prev->to] == PAWN) {
