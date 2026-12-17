@@ -676,6 +676,41 @@ struct Board {
         }
     }
 
+    // Disjoint complement of genPseudo(ml, true): quiet pawn pushes (non-promo), quiet piece moves, and castling.
+    void genQuiets(MoveList& ml) const {
+        const int us = stm;
+        const U64 empty = ~all;
+
+        const int up = us == WHITE ? 8 : -8;
+        const int startRank = us == WHITE ? 1 : 6;
+        const int promoRank = us == WHITE ? 7 : 0;
+        U64 pawns = pc[us][PAWN];
+        while (pawns) {
+            const int from = popLsb(pawns);
+            const int to = from + up;
+            if (!(all & bit(to)) && (to / 8) != promoRank) {
+                ml.add(from, to);
+                if (from / 8 == startRank && !(all & bit(to + up))) ml.add(from, to + up, F_DOUBLE);
+            }
+        }
+
+        auto emitQuiets = [&](int from, U64 targets) {
+            while (targets) ml.add(from, popLsb(targets), 0);
+        };
+        U64 b;
+        b = pc[us][KNIGHT]; while (b) { int s = popLsb(b); emitQuiets(s, knightAtt[s] & empty); }
+        b = pc[us][BISHOP]; while (b) { int s = popLsb(b); emitQuiets(s, bishopAtt(s, all) & empty); }
+        b = pc[us][ROOK];   while (b) { int s = popLsb(b); emitQuiets(s, rookAtt(s, all) & empty); }
+        b = pc[us][QUEEN];  while (b) { int s = popLsb(b); emitQuiets(s, (bishopAtt(s, all) | rookAtt(s, all)) & empty); }
+        b = pc[us][KING];   while (b) { int s = popLsb(b); emitQuiets(s, kingAtt[s] & empty); }
+
+        const int kRight = us == WHITE ? WK : BK, qRight = us == WHITE ? WQ : BQ;
+        if (castling & (kRight | qRight)) {
+            if (canCastle(us, true))  ml.add(g_castle.king[us], g_castle.rook[us][0], F_CASTLE);
+            if (canCastle(us, false)) ml.add(g_castle.king[us], g_castle.rook[us][1], F_CASTLE);
+        }
+    }
+
     void genLegal(MoveList& out) const {
         const PinCheckInfo ci = computePinInfo();
         if (ci.checkers & (ci.checkers - 1)) {  // double check: only king evasions are possible
@@ -2494,12 +2529,36 @@ static inline int64_t nowSteadyNs() {
 // write from another thread fails the XOR check, so a probe returns either a consistent entry or a miss.
 // The index is a multiply-shift, so any Hash size in MB is used in full (not just the next power of two).
 enum { TT_EXACT, TT_LOWER, TT_UPPER };
+constexpr int16_t TT_NO_EVAL = -32001;
 struct TTEntry {  // decoded view of a slot
     Move move;
+    int16_t rawEval = TT_NO_EVAL;
     int16_t score = 0;
     int8_t depth = 0;
     uint8_t gf = 0;  // bit 7: ttPv | bits 2..6: generation (1..31) | bits 0..1: flag
 };
+inline uint16_t packMove16(const Move& m) {
+    uint16_t kind = 0;
+    if (m.promo) kind = (uint16_t)(((m.flags & F_CAPTURE) ? 8 : 4) + m.promo);
+    else if (m.flags & F_CAPTURE) kind = 1;
+    else if (m.flags & F_DOUBLE)  kind = 2;
+    else if (m.flags & F_EP)      kind = 3;
+    else if (m.flags & F_CASTLE)  kind = 4;
+    return (uint16_t)((m.from & 63) | ((m.to & 63) << 6) | (kind << 12));
+}
+inline Move unpackMove16(uint16_t p) {
+    Move m;
+    m.from = (uint8_t)(p & 63);
+    m.to = (uint8_t)((p >> 6) & 63);
+    const uint16_t kind = (p >> 12) & 15;
+    if (kind == 1) m.flags = F_CAPTURE;
+    else if (kind == 2) m.flags = F_DOUBLE;
+    else if (kind == 3) m.flags = F_EP;
+    else if (kind == 4) m.flags = F_CASTLE;
+    else if (kind >= 5 && kind <= 8) { m.promo = (uint8_t)(kind - 4); m.flags = 0; }
+    else if (kind >= 9 && kind <= 12) { m.promo = (uint8_t)(kind - 8); m.flags = F_CAPTURE; }
+    return m;
+}
 inline int toTT(int score, int ply) {  // mate scores are stored relative to the node
     if (score >= MATE - MAX_PLY) return score + ply;
     if (score <= -(MATE - MAX_PLY)) return score - ply;
@@ -2524,12 +2583,13 @@ struct TT {
         if (t) ::operator delete(t, std::align_val_t(64));
     }
     static U64 pack(const TTEntry& e) {
-        return (U64)e.move.from | ((U64)e.move.to << 8) | ((U64)e.move.promo << 16) | ((U64)e.move.flags << 24) |
+        return (U64)packMove16(e.move) | ((U64)(uint16_t)e.rawEval << 16) |
                ((U64)(uint16_t)e.score << 32) | ((U64)(uint8_t)e.depth << 48) | ((U64)e.gf << 56);
     }
     static TTEntry unpack(U64 d) {
         TTEntry e;
-        e.move.from = (uint8_t)d; e.move.to = (uint8_t)(d >> 8); e.move.promo = (uint8_t)(d >> 16); e.move.flags = (uint8_t)(d >> 24);
+        e.move = unpackMove16((uint16_t)d);
+        e.rawEval = (int16_t)(uint16_t)(d >> 16);
         e.score = (int16_t)(uint16_t)(d >> 32); e.depth = (int8_t)(uint8_t)(d >> 48); e.gf = (uint8_t)(d >> 56);
         return e;
     }
@@ -2565,7 +2625,7 @@ struct TT {
         }
         return false;
     }
-    void store(U64 key, const Move& m, int score, int depth, int flag, bool isPv = false) {
+    void store(U64 key, const Move& m, int score, int depth, int flag, bool isPv = false, int16_t rawEval = TT_NO_EVAL) {
         Cluster& cl = t[idx(key)];
         const uint8_t g = gen.load(std::memory_order_relaxed);
         int victim = 0, worstVal = INT32_MAX;
@@ -2584,6 +2644,7 @@ struct TT {
         if (same && flag != TT_EXACT && ((old.gf >> 2) & 31) == g && depth + 2 < old.depth) return;
         TTEntry e;
         e.move = (m.from != m.to || !same) ? m : old.move;
+        e.rawEval = (rawEval != TT_NO_EVAL || !same) ? rawEval : old.rawEval;
         e.score = (int16_t)score; e.depth = (int8_t)std::min(depth, 100);
         const bool keepPv = isPv || (same && (old.gf & 0x80) != 0);
         e.gf = (uint8_t)((keepPv ? 0x80 : 0) | (g << 2) | flag);
@@ -2981,15 +3042,21 @@ struct alignas(64) Search {
         }
     }
 
-    int eval(const Board& b, int ply) {
+    int eval(const Board& b, int ply, int16_t cachedRaw = TT_NO_EVAL, int16_t* outRaw = nullptr) {
         if (!g_useNNUE) {
+            if (outRaw) *outRaw = TT_NO_EVAL;
             const int connected = (g_feat & 8192) ? connectedPawnScore(b) : 0;
             const int defense = tacticalDefenseScore(b);
             return evaluateHCE(b) + (b.stm == WHITE ? connected + defense : -connected - defense);
         }
-        if (insufficientMaterial(b)) return 0;
+        if (insufficientMaterial(b)) {
+            if (outRaw) *outRaw = 0;
+            return 0;
+        }
         int nnueScore;
-        if (g_useHKP64) {
+        if (cachedRaw != TT_NO_EVAL) {
+            nnueScore = cachedRaw;
+        } else if (g_useHKP64) {
             ensureHKPPersp(ply, b, WHITE);
             ensureHKPPersp(ply, b, BLACK);
             nnueScore = hkp64Out(accStack[ply].v[b.stm], accStack[ply].v[b.stm ^ 1]);
@@ -3033,6 +3100,7 @@ struct alignas(64) Search {
 #endif
             nnueScore = nnueOut(accStack[ply].v[b.stm], accStack[ply].v[b.stm ^ 1]);
         }
+        if (outRaw) *outRaw = (int16_t)std::max(-30000, std::min(30000, nnueScore));
         int sc = nnueScore;
         if (g_useHKP64 && g_hkpMatAnchor > 0) {
             const int us = b.stm, them = us ^ 1;
@@ -3263,11 +3331,13 @@ struct alignas(64) Search {
         const bool isPv = beta - alpha > 1;
         Move ttMove, bestMove;
         bool hasTT = false, ttPv = isPv;
+        int16_t ttRawEval = TT_NO_EVAL, rawEv = TT_NO_EVAL;
         if (g_feat & 8) {
             TTEntry te;
             if (tt->probe(b.key, te)) {
                 ttMove = te.move;
                 hasTT = ttMove.from != ttMove.to;
+                ttRawEval = te.rawEval;
                 ttPv = ttPv || ((te.gf & 0x80) != 0);
                 if (!isPv && !verifyChecks && b.half < 90) {
                     int s = fromTT(te.score, ply);
@@ -3278,7 +3348,7 @@ struct alignas(64) Search {
         }
         int best = -INF;
         if (!check) {
-            best = eval(b, ply);
+            best = eval(b, ply, ttRawEval, &rawEv);
             if (g_feat & 65536) best += evalCorrection(b, ply);
             if (best >= beta) return best;
             if (best > alpha) alpha = best;
@@ -3370,7 +3440,7 @@ struct alignas(64) Search {
         }
         if (g_feat & 8) {
             int flag = best <= alphaOrig ? TT_UPPER : best >= beta ? TT_LOWER : TT_EXACT;
-            tt->store(b.key, flag == TT_UPPER ? Move() : bestMove, toTT(best, ply), 0, flag, ttPv);
+            tt->store(b.key, flag == TT_UPPER ? Move() : bestMove, toTT(best, ply), 0, flag, ttPv, rawEv);
         }
         return best;
     }
@@ -3415,12 +3485,14 @@ struct alignas(64) Search {
         bool hasTT = false;
         int ttScore = 0, ttDepth = -1, ttFlag = TT_UPPER;
         bool ttHit = false, ttPv = isPv;
+        int16_t ttRawEval = TT_NO_EVAL, rawEv = TT_NO_EVAL;
         {
             TTEntry te;
             if (tt->probe(b.key, te)) {
                 ttMove = te.move;
                 hasTT = ttMove.from != ttMove.to;
                 ttHit = true;
+                ttRawEval = te.rawEval;
                 ttPv = ttPv || ((te.gf & 0x80) != 0);
                 ttScore = fromTT(te.score, ply); ttDepth = te.depth; ttFlag = te.gf & 3;
                 if (!hasExcl && ply > 0 && !isPv && b.half < 90 && ttDepth >= depth) {
@@ -3455,7 +3527,7 @@ struct alignas(64) Search {
         if (!hasTT && depth >= 4 && !check) depth--;
 
         const bool noMate = beta < MATE - MAX_PLY && alpha > -(MATE - MAX_PLY);
-        int staticEval = check ? -INF : eval(b, ply);
+        int staticEval = check ? -INF : eval(b, ply, ttRawEval, &rawEv);
         if ((g_feat & 65536) && !check) staticEval += evalCorrection(b, ply);
         evalStack[ply] = staticEval;
         int pruneEval = staticEval;
@@ -3533,7 +3605,7 @@ struct alignas(64) Search {
                 keys.pop_back();
                 if (stopped) return 0;
                 if (ps >= probBeta) {
-                    tt->store(b.key, pm, toTT(ps, ply), depth - 3, TT_LOWER);
+                    tt->store(b.key, pm, toTT(ps, ply), depth - 3, TT_LOWER, ttPv, rawEv);
                     return ps - (probBeta - beta);
                 }
             }
@@ -3553,30 +3625,123 @@ struct alignas(64) Search {
         bool hasCm = false;
         if ((g_feat & 4) && prev) { cmv = counter[prev->from][prev->to]; hasCm = cmv.from != cmv.to; }
 
-        // Staged move generation: a hash move that is really a pseudo-legal move here is searched BEFORE the rest of the
-        // list is generated and scored (many nodes cut off on it, so generation and every see() call are skipped).
-        // The root keeps the full ordered list because the previous iteration's PV move has to come first there.
+        // Staged move generation (ply > 0): TT move -> good captures/promotions -> quiets -> bad captures.
+        // Skips generating and scoring all quiet moves whenever the hash move or a winning capture cuts off!
+        // Root (ply == 0) keeps the full ordered list because pvMove, rootCorridor, and prevRootNodes order all moves.
         const bool ttPseudo = hasTT && isPseudoLegal(b, ttMove);
         const bool staged = ttPseudo && ply > 0 && !(hasExcl && sameMove(ttMove, excluded));
 
-        const U64 enemyPawnAtt = pawnAttacksBB(b.stm ^ 1, b.pc[b.stm ^ 1][PAWN]);
+        U64 enemyPawnAtt = 0;
         MoveList ml;
         int sc[256];
-        bool generated = false;
-        int firstIdx = 0;  // first index of the generated list that still has to be picked
-        auto generate = [&]() {
-            generated = true;
-            b.genPseudo(ml);
-            if (staged) {
-                // The hash move was already searched: park it at index 0 (swapped with whatever was there, exactly what
-                // best-first selection used to do with it) and neither score nor pick it again.
-                for (int k = 0; k < ml.n; k++)
-                    if (sameMove(ml.m[k], ttMove)) { std::swap(ml.m[0], ml.m[k]); break; }
-                firstIdx = 1;
+        int pickIdx = 0;
+        Move badCaps[64];
+        int nBadCaps = 0, badIdx = 0;
+        enum { ST_ROOT_GEN, ST_ROOT, ST_TT, ST_GEN_CAPS, ST_CAPS, ST_GEN_QUIETS, ST_QUIETS, ST_BAD_CAPS, ST_DONE };
+        int stage = (ply == 0) ? ST_ROOT_GEN : (staged ? ST_TT : ST_GEN_CAPS);
+        auto nextMove = [&](Move& out) -> bool {
+            for (;;) {
+                switch (stage) {
+                    case ST_ROOT_GEN: {
+                        enemyPawnAtt = pawnAttacksBB(b.stm ^ 1, b.pc[b.stm ^ 1][PAWN]);
+                        b.genPseudo(ml);
+                        const Move* orderTT = ttPseudo ? &ttMove : nullptr;
+                        for (int k = 0; k < ml.n; k++)
+                            sc[k] = scoreMove(b, ml.m[k], ply, orderTT, hasCm ? &cmv : nullptr, c1, c2, c4, enemyPawnAtt);
+                        pickIdx = 0;
+                        stage = ST_ROOT;
+                        break;
+                    }
+                    case ST_ROOT: {
+                        while (pickIdx < ml.n) {
+                            pickBest(ml, sc, pickIdx);
+                            const Move m = ml.m[pickIdx];
+                            if ((m.flags & (F_CAPTURE | F_EP)) && sc[pickIdx] >= 950000 && sc[pickIdx] < 1500000 && !m.promo) {
+                                const int vic = (m.flags & F_EP) ? PAWN : b.mb[m.to];
+                                const int mov = b.mb[m.from];
+                                if (SEE_VAL[vic] < SEE_VAL[mov] && !see_ge(b, m, 0)) {
+                                    sc[pickIdx] -= 2000000;
+                                    continue;
+                                }
+                            }
+                            pickIdx++;
+                            out = m;
+                            return true;
+                        }
+                        stage = ST_DONE;
+                        return false;
+                    }
+                    case ST_TT:
+                        stage = ST_GEN_CAPS;
+                        out = ttMove;
+                        return true;
+                    case ST_GEN_CAPS: {
+                        ml.n = 0;
+                        pickIdx = 0;
+                        b.genPseudo(ml, true);
+                        if (staged && !isQuiet(ttMove)) {
+                            for (int k = 0; k < ml.n; k++)
+                                if (sameMove(ml.m[k], ttMove)) { std::swap(ml.m[0], ml.m[k]); pickIdx = 1; break; }
+                        }
+                        for (int k = pickIdx; k < ml.n; k++)
+                            sc[k] = scoreMove(b, ml.m[k], ply);
+                        stage = ST_CAPS;
+                        break;
+                    }
+                    case ST_CAPS: {
+                        while (pickIdx < ml.n) {
+                            pickBest(ml, sc, pickIdx);
+                            const Move m = ml.m[pickIdx];
+                            const int s = sc[pickIdx++];
+                            if ((m.flags & (F_CAPTURE | F_EP)) && s >= 950000 && s < 1500000 && !m.promo) {
+                                const int vic = (m.flags & F_EP) ? PAWN : b.mb[m.to];
+                                const int mov = b.mb[m.from];
+                                if (SEE_VAL[vic] < SEE_VAL[mov] && !see_ge(b, m, 0)) {
+                                    if (nBadCaps < 64) badCaps[nBadCaps++] = m;
+                                    continue;
+                                }
+                            }
+                            out = m;
+                            return true;
+                        }
+                        stage = ST_GEN_QUIETS;
+                        break;
+                    }
+                    case ST_GEN_QUIETS: {
+                        enemyPawnAtt = pawnAttacksBB(b.stm ^ 1, b.pc[b.stm ^ 1][PAWN]);
+                        ml.n = 0;
+                        pickIdx = 0;
+                        b.genQuiets(ml);
+                        if (staged && isQuiet(ttMove)) {
+                            for (int k = 0; k < ml.n; k++)
+                                if (sameMove(ml.m[k], ttMove)) { std::swap(ml.m[0], ml.m[k]); pickIdx = 1; break; }
+                        }
+                        for (int k = pickIdx; k < ml.n; k++)
+                            sc[k] = scoreMove(b, ml.m[k], ply, nullptr, hasCm ? &cmv : nullptr, c1, c2, c4, enemyPawnAtt);
+                        stage = ST_QUIETS;
+                        break;
+                    }
+                    case ST_QUIETS: {
+                        if (pickIdx < ml.n) {
+                            pickBest(ml, sc, pickIdx);
+                            out = ml.m[pickIdx++];
+                            return true;
+                        }
+                        stage = ST_BAD_CAPS;
+                        break;
+                    }
+                    case ST_BAD_CAPS: {
+                        if (badIdx < nBadCaps) {
+                            out = badCaps[badIdx++];
+                            return true;
+                        }
+                        stage = ST_DONE;
+                        return false;
+                    }
+                    default:
+                        return false;
+                }
             }
-            const Move* orderTT = (ttPseudo && !staged) ? &ttMove : nullptr;
-            for (int k = firstIdx; k < ml.n; k++)
-                sc[k] = scoreMove(b, ml.m[k], ply, orderTT, hasCm ? &cmv : nullptr, c1, c2, c4, enemyPawnAtt);
         };
 
         const bool singularOK = !hasExcl && (g_feat & 256) && ply > 0 && ply < 2 * rootDepth && staged && depth >= 6 &&
@@ -3586,27 +3751,8 @@ struct alignas(64) Search {
         bool bestFromRep = false;
         const bool useRootBias = (ply == 0 && !isHelper);
         Move bestMove, quiets[64], capsTried[32];
-        for (int idx = staged ? -1 : 0;; idx++) {
-            Move m;
-            if (idx < 0) {
-                m = ttMove;  // stage 1: hash move, no generation yet
-            } else {
-                if (!generated) generate();  // stage 2: everything else, best-first
-                if (idx < firstIdx) idx = firstIdx;
-                if (idx >= ml.n) break;
-                pickBest(ml, sc, idx);
-                m = ml.m[idx];
-                // Lazy SEE check: defer losing captures below all quiets without paying upfront SEE for pruned moves.
-                if ((m.flags & (F_CAPTURE | F_EP)) && sc[idx] >= 950000 && sc[idx] < 1500000 && !m.promo) {
-                    const int vic = (m.flags & F_EP) ? PAWN : b.mb[m.to];
-                    const int mov = b.mb[m.from];
-                    if (SEE_VAL[vic] < SEE_VAL[mov] && !see_ge(b, m, 0)) {
-                        sc[idx] -= 2000000;
-                        idx--;
-                        continue;
-                    }
-                }
-            }
+        Move m;
+        while (nextMove(m)) {
             if (ply == 0 && rootMovesRestricted &&
                 std::none_of(rootMoves.begin(), rootMoves.end(), [&](const Move& allowed) {
                     return sameMove(m, allowed);
@@ -3793,7 +3939,7 @@ struct alignas(64) Search {
                     if (ply >= 2 && mvPiece[ply - 2] != NO_PIECE)
                         updCorr(prev2Corr[b.stm][mvPiece[ply - 2]][mvTo[ply - 2]]);
                 }
-                tt->store(b.key, flag == TT_UPPER ? Move() : bestMove, toTT(ttStoreScore, ply), depth, flag, ttPv);
+                tt->store(b.key, flag == TT_UPPER ? Move() : bestMove, toTT(ttStoreScore, ply), depth, flag, ttPv, rawEv);
             }
         }
         return best;
@@ -4355,6 +4501,7 @@ void uciLoop() {
                 g_useNNUE = (value == "true") &&
                     (g_nnue.h > 0 || g_bucketedNNUE.h > 0 || g_useNNUE768 || g_useHKP64);
                 g_nnGen++;
+                searcher.ownTT.clear();
             }
         } else if (cmd == "ucinewgame") {
             stopSearch();
