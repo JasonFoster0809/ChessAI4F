@@ -55,6 +55,7 @@ void emit(const std::string& s) {
 
 // ---------- Attack tables ----------
 U64 knightAtt[64], kingAtt[64], pawnAtt[2][64];
+U64 bishopEmptyAtt[64], rookEmptyAtt[64];
 U64 fileMask[8], adjFileMask[8], passedMask[2][64], shieldMask[2][64];
 U64 lineBB[64][64], betweenBB[64][64];
 bool g_chess960 = false;
@@ -199,6 +200,10 @@ void initTables() {
     }
     initMagics(true);
     initMagics(false);
+    for (int sq = 0; sq < 64; sq++) {
+        bishopEmptyAtt[sq] = bishopAtt(sq, 0);
+        rookEmptyAtt[sq] = rookAtt(sq, 0);
+    }
     for (int s1 = 0; s1 < 64; s1++) {
         for (int s2 = 0; s2 < 64; s2++) {
             lineBB[s1][s2] = betweenBB[s1][s2] = 0;
@@ -287,7 +292,7 @@ struct BucketedNNUE {
     int kingBuckets = 8;
     int h = 0, qa = NN_QA, qb = 64, scale = 400;
     bool int16Safe = false;
-    bool simdOutSafe = false;
+    uint8_t simdOutMode[NN_OUTPUT_BUCKETS] = {};
     AlignedVec<int16_t> w1, b1, outW;
     std::vector<int32_t> outBias;
 };
@@ -470,19 +475,21 @@ struct Board {
         U64 pinned = 0;        // own pieces pinned to own king
         U64 dcCandidates = 0;  // own pieces blocking a slider ray to opponent king
         U64 checkSq[6] = {};   // destination squares giving direct check per piece type
+        bool hasCheckInfo = false;
     };
 
-    PinCheckInfo computePinInfo() const {
+    PinCheckInfo computePinInfo(bool knownNotCheck = false) const {
         const int us = stm, them = us ^ 1;
         PinCheckInfo ci;
         ci.ksq = lsb(pc[us][KING]);
-        ci.checkers = (pawnAtt[us][ci.ksq] & pc[them][PAWN]) |
-                      (knightAtt[ci.ksq] & pc[them][KNIGHT]) |
-                      (bishopAtt(ci.ksq, all) & (pc[them][BISHOP] | pc[them][QUEEN])) |
-                      (rookAtt(ci.ksq, all)   & (pc[them][ROOK]   | pc[them][QUEEN]));
-
-        U64 snipers = ((bishopAtt(ci.ksq, 0) & (pc[them][BISHOP] | pc[them][QUEEN])) |
-                       (rookAtt(ci.ksq, 0)   & (pc[them][ROOK]   | pc[them][QUEEN]))) & ~ci.checkers;
+        if (!knownNotCheck) {
+            ci.checkers = (pawnAtt[us][ci.ksq] & pc[them][PAWN]) |
+                          (knightAtt[ci.ksq] & pc[them][KNIGHT]) |
+                          (bishopAtt(ci.ksq, all) & (pc[them][BISHOP] | pc[them][QUEEN])) |
+                          (rookAtt(ci.ksq, all)   & (pc[them][ROOK]   | pc[them][QUEEN]));
+        }
+        U64 snipers = ((bishopEmptyAtt[ci.ksq] & (pc[them][BISHOP] | pc[them][QUEEN])) |
+                       (rookEmptyAtt[ci.ksq]   & (pc[them][ROOK]   | pc[them][QUEEN]))) & ~ci.checkers;
         while (snipers) {
             const int s = popLsb(snipers);
             const U64 b = betweenBB[ci.ksq][s] & all;
@@ -491,25 +498,29 @@ struct Board {
         return ci;
     }
 
-    PinCheckInfo computePinCheck() const {
+    void fillCheckInfo(PinCheckInfo& ci) const {
+        if (ci.hasCheckInfo) return;
         const int us = stm, them = us ^ 1;
-        PinCheckInfo ci = computePinInfo();
         ci.oppKsq = lsb(pc[them][KING]);
-
-        U64 ourSnipers = (bishopAtt(ci.oppKsq, 0) & (pc[us][BISHOP] | pc[us][QUEEN])) |
-                         (rookAtt(ci.oppKsq, 0)   & (pc[us][ROOK]   | pc[us][QUEEN]));
+        U64 ourSnipers = (bishopEmptyAtt[ci.oppKsq] & (pc[us][BISHOP] | pc[us][QUEEN])) |
+                         (rookEmptyAtt[ci.oppKsq]   & (pc[us][ROOK]   | pc[us][QUEEN]));
         while (ourSnipers) {
             const int s = popLsb(ourSnipers);
             const U64 b = betweenBB[ci.oppKsq][s] & all;
             if (b && !(b & (b - 1))) ci.dcCandidates |= b & occ[us];
         }
-
         ci.checkSq[PAWN]   = pawnAtt[them][ci.oppKsq];
         ci.checkSq[KNIGHT] = knightAtt[ci.oppKsq];
         ci.checkSq[BISHOP] = bishopAtt(ci.oppKsq, all);
         ci.checkSq[ROOK]   = rookAtt(ci.oppKsq, all);
         ci.checkSq[QUEEN]  = ci.checkSq[BISHOP] | ci.checkSq[ROOK];
         ci.checkSq[KING]   = 0;
+        ci.hasCheckInfo = true;
+    }
+
+    PinCheckInfo computePinCheck(bool knownNotCheck = false) const {
+        PinCheckInfo ci = computePinInfo(knownNotCheck);
+        fillCheckInfo(ci);
         return ci;
     }
 
@@ -1517,32 +1528,36 @@ bool loadBucketedNNUEStream(std::istream& f, std::streamoff fileSize, BucketedNN
 
     n.int16Safe = (h % 16 == 0);
     if (n.int16Safe) {
-        std::vector<int> maxW(h, 0);
+        std::vector<int16_t> col(768);
         for (int b = 0; b < kb && n.int16Safe; b++) {
-            std::fill(maxW.begin(), maxW.end(), 0);
-            for (int ft = 0; ft < 768; ft++) {
-                const int16_t* row = n.w1.data() + ((size_t)b * 768 + ft) * h;
-                for (int i = 0; i < h; i++) {
-                    int v = std::abs((int)row[i]);
-                    if (v > maxW[i]) maxW[i] = v;
-                }
-            }
             for (int i = 0; i < h; i++) {
-                if (std::abs((int)n.b1[i]) + 34 * maxW[i] > INT16_MAX) { n.int16Safe = false; break; }
+                for (int ft = 0; ft < 768; ft++)
+                    col[ft] = n.w1[((size_t)b * 768 + ft) * h + i];
+                std::nth_element(col.begin(), col.begin() + 32, col.end());
+                int32_t minSum = n.b1[i];
+                for (int k = 0; k < 32; k++) if (col[k] < 0) minSum += col[k];
+                std::nth_element(col.begin(), col.end() - 32, col.end());
+                int32_t maxSum = n.b1[i];
+                for (int k = 768 - 32; k < 768; k++) if (col[k] > 0) maxSum += col[k];
+                if (minSum < INT16_MIN || maxSum > INT16_MAX) {
+                    n.int16Safe = false;
+                    break;
+                }
             }
         }
     }
-    n.simdOutSafe = n.int16Safe;
-    for (int ob = 0; ob < NN_OUTPUT_BUCKETS && n.simdOutSafe; ob++) {
-        int64_t sumAbs = 0;
+    for (int ob = 0; ob < NN_OUTPUT_BUCKETS; ob++) {
+        if (!n.int16Safe) {
+            n.simdOutMode[ob] = 0;
+            continue;
+        }
         int maxOw = 0;
         const int16_t* ow = n.outW.data() + (size_t)ob * 2 * h;
         for (int j = 0; j < 2 * h; j++) {
             int a = std::abs((int)ow[j]);
             if (a > maxOw) maxOw = a;
-            sumAbs += a;
         }
-        if (maxOw > 128 || (int64_t)n.qa * n.qa * sumAbs > INT32_MAX) n.simdOutSafe = false;
+        n.simdOutMode[ob] = (maxOw <= 128 && h <= 1024) ? 1 : 2;
     }
 
     loaded = std::move(n);
@@ -1559,9 +1574,15 @@ void activateBucketedNNUE(BucketedNNUE&& loaded, const std::string& label) {
     g_useHKP64 = false;
     g_useNNUE = true;
     g_nnGen++;
-    g_nnueInfo = "NNUE loaded: " + label + " (king buckets " +
-                 std::to_string(g_bucketedNNUE.kingBuckets) + ", hidden " +
-                 std::to_string(g_bucketedNNUE.h) + ")";
+    int nFast = 0, nWide = 0;
+    for (int ob = 0; ob < NN_OUTPUT_BUCKETS; ob++) {
+        if (g_bucketedNNUE.simdOutMode[ob] == 1) nFast++;
+        else if (g_bucketedNNUE.simdOutMode[ob] == 2) nWide++;
+    }
+    g_nnueInfo = "NNUE loaded: " + label + " (kb=" + std::to_string(g_bucketedNNUE.kingBuckets) +
+                 ", h=" + std::to_string(g_bucketedNNUE.h) +
+                 ", int16=" + std::to_string(g_bucketedNNUE.int16Safe ? 1 : 0) +
+                 ", outSIMD=fast" + std::to_string(nFast) + "/wide" + std::to_string(nWide) + ")";
     g_nnueError.clear();
 }
 
@@ -1804,7 +1825,14 @@ inline size_t bucketedIdx(int bucket, bool mirror, int color, int piece, int sq,
 #endif
 
 BITCHESS_AVX2_ATTR
-inline int32_t bucketedDotAVX2(const int16_t* __restrict us, const int16_t* __restrict them,
+inline int64_t hsum256_i32_to_i64(__m256i v) {
+    alignas(32) int32_t tmp[8];
+    _mm256_store_si256((__m256i*)tmp, v);
+    return (int64_t)tmp[0] + tmp[1] + tmp[2] + tmp[3] + tmp[4] + tmp[5] + tmp[6] + tmp[7];
+}
+
+BITCHESS_AVX2_ATTR
+inline int64_t bucketedDotAVX2(const int16_t* __restrict us, const int16_t* __restrict them,
                                const int16_t* __restrict wUs, const int16_t* __restrict wThem, int h) {
     const __m256i zero = _mm256_setzero_si256();
     const __m256i qa = _mm256_set1_epi16(NN_QA);
@@ -1834,14 +1862,41 @@ inline int32_t bucketedDotAVX2(const int16_t* __restrict us, const int16_t* __re
         __m256i wt = _mm256_loadu_si256((const __m256i*)(wThem + i));
         sum2 = _mm256_add_epi32(sum2, _mm256_madd_epi16(_mm256_mullo_epi16(t, wt), t));
     }
-    __m256i sum = _mm256_add_epi32(_mm256_add_epi32(sum0, sum1), _mm256_add_epi32(sum2, sum3));
-    __m128i s128 = _mm_add_epi32(_mm256_castsi256_si128(sum), _mm256_extracti128_si256(sum, 1));
-    s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, 0x4E));
-    s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, 0xB1));
-    return _mm_cvtsi128_si32(s128);
+    return hsum256_i32_to_i64(_mm256_add_epi32(sum0, sum1)) +
+           hsum256_i32_to_i64(_mm256_add_epi32(sum2, sum3));
 }
 
-inline int32_t bucketedDotSSE2(const int16_t* __restrict us, const int16_t* __restrict them,
+BITCHESS_AVX2_ATTR
+inline int64_t bucketedDotAVX2WideHalf(const int16_t* __restrict x, const int16_t* __restrict w, int h) {
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i qa = _mm256_set1_epi16(NN_QA);
+    __m256i s0 = zero, s1 = zero, s2 = zero, s3 = zero;
+    for (int i = 0; i < h; i += 16) {
+        __m256i v = _mm256_min_epi16(_mm256_max_epi16(_mm256_load_si256((const __m256i*)(x + i)), zero), qa);
+        __m256i v2 = _mm256_mullo_epi16(v, v);
+        __m256i wv = _mm256_loadu_si256((const __m256i*)(w + i));
+        __m256i v2Lo = _mm256_cvtepu16_epi32(_mm256_castsi256_si128(v2));
+        __m256i v2Hi = _mm256_cvtepu16_epi32(_mm256_extracti128_si256(v2, 1));
+        __m256i wLo  = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(wv));
+        __m256i wHi  = _mm256_cvtepi16_epi32(_mm256_extracti128_si256(wv, 1));
+        s0 = _mm256_add_epi64(s0, _mm256_mul_epi32(v2Lo, wLo));
+        s1 = _mm256_add_epi64(s1, _mm256_mul_epi32(_mm256_srli_epi64(v2Lo, 32), _mm256_srli_epi64(wLo, 32)));
+        s2 = _mm256_add_epi64(s2, _mm256_mul_epi32(v2Hi, wHi));
+        s3 = _mm256_add_epi64(s3, _mm256_mul_epi32(_mm256_srli_epi64(v2Hi, 32), _mm256_srli_epi64(wHi, 32)));
+    }
+    __m256i s = _mm256_add_epi64(_mm256_add_epi64(s0, s1), _mm256_add_epi64(s2, s3));
+    alignas(32) int64_t tmp[4];
+    _mm256_store_si256((__m256i*)tmp, s);
+    return tmp[0] + tmp[1] + tmp[2] + tmp[3];
+}
+
+BITCHESS_AVX2_ATTR
+inline int64_t bucketedDotAVX2Wide(const int16_t* __restrict us, const int16_t* __restrict them,
+                                   const int16_t* __restrict wUs, const int16_t* __restrict wThem, int h) {
+    return bucketedDotAVX2WideHalf(us, wUs, h) + bucketedDotAVX2WideHalf(them, wThem, h);
+}
+
+inline int64_t bucketedDotSSE2(const int16_t* __restrict us, const int16_t* __restrict them,
                                const int16_t* __restrict wUs, const int16_t* __restrict wThem, int h) {
     const __m128i zero = _mm_setzero_si128();
     const __m128i qa = _mm_set1_epi16(NN_QA);
@@ -1855,33 +1910,55 @@ inline int32_t bucketedDotSSE2(const int16_t* __restrict us, const int16_t* __re
         __m128i wt = _mm_loadu_si128((const __m128i*)(wThem + i));
         sum1 = _mm_add_epi32(sum1, _mm_madd_epi16(_mm_mullo_epi16(t, wt), t));
     }
-    __m128i s128 = _mm_add_epi32(sum0, sum1);
-    s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, 0x4E));
-    s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, 0xB1));
-    return _mm_cvtsi128_si32(s128);
+    alignas(16) int32_t a[4], b[4];
+    _mm_store_si128((__m128i*)a, sum0);
+    _mm_store_si128((__m128i*)b, sum1);
+    return (int64_t)a[0] + a[1] + a[2] + a[3] + b[0] + b[1] + b[2] + b[3];
 }
 
 BITCHESS_AVX2_ATTR
 inline void accFusedAVX2_11(const int16_t* __restrict src, int16_t* __restrict dst,
                             const int16_t* __restrict a0, const int16_t* __restrict s0, int h) {
     int i = 0;
-    for (; i + 64 <= h; i += 64) {
+    for (; i + 128 <= h; i += 128) {
+        if (i + 128 < h) {
+            _mm_prefetch((const char*)(a0 + i + 128), _MM_HINT_T0);
+            _mm_prefetch((const char*)(a0 + i + 192), _MM_HINT_T0);
+            _mm_prefetch((const char*)(s0 + i + 128), _MM_HINT_T0);
+            _mm_prefetch((const char*)(s0 + i + 192), _MM_HINT_T0);
+        }
         __m256i v0 = _mm256_load_si256((const __m256i*)(src + i));
         __m256i v1 = _mm256_load_si256((const __m256i*)(src + i + 16));
         __m256i v2 = _mm256_load_si256((const __m256i*)(src + i + 32));
         __m256i v3 = _mm256_load_si256((const __m256i*)(src + i + 48));
+        __m256i v4 = _mm256_load_si256((const __m256i*)(src + i + 64));
+        __m256i v5 = _mm256_load_si256((const __m256i*)(src + i + 80));
+        __m256i v6 = _mm256_load_si256((const __m256i*)(src + i + 96));
+        __m256i v7 = _mm256_load_si256((const __m256i*)(src + i + 112));
         v0 = _mm256_add_epi16(v0, _mm256_loadu_si256((const __m256i*)(a0 + i)));
         v1 = _mm256_add_epi16(v1, _mm256_loadu_si256((const __m256i*)(a0 + i + 16)));
         v2 = _mm256_add_epi16(v2, _mm256_loadu_si256((const __m256i*)(a0 + i + 32)));
         v3 = _mm256_add_epi16(v3, _mm256_loadu_si256((const __m256i*)(a0 + i + 48)));
+        v4 = _mm256_add_epi16(v4, _mm256_loadu_si256((const __m256i*)(a0 + i + 64)));
+        v5 = _mm256_add_epi16(v5, _mm256_loadu_si256((const __m256i*)(a0 + i + 80)));
+        v6 = _mm256_add_epi16(v6, _mm256_loadu_si256((const __m256i*)(a0 + i + 96)));
+        v7 = _mm256_add_epi16(v7, _mm256_loadu_si256((const __m256i*)(a0 + i + 112)));
         v0 = _mm256_sub_epi16(v0, _mm256_loadu_si256((const __m256i*)(s0 + i)));
         v1 = _mm256_sub_epi16(v1, _mm256_loadu_si256((const __m256i*)(s0 + i + 16)));
         v2 = _mm256_sub_epi16(v2, _mm256_loadu_si256((const __m256i*)(s0 + i + 32)));
         v3 = _mm256_sub_epi16(v3, _mm256_loadu_si256((const __m256i*)(s0 + i + 48)));
+        v4 = _mm256_sub_epi16(v4, _mm256_loadu_si256((const __m256i*)(s0 + i + 64)));
+        v5 = _mm256_sub_epi16(v5, _mm256_loadu_si256((const __m256i*)(s0 + i + 80)));
+        v6 = _mm256_sub_epi16(v6, _mm256_loadu_si256((const __m256i*)(s0 + i + 96)));
+        v7 = _mm256_sub_epi16(v7, _mm256_loadu_si256((const __m256i*)(s0 + i + 112)));
         _mm256_store_si256((__m256i*)(dst + i), v0);
         _mm256_store_si256((__m256i*)(dst + i + 16), v1);
         _mm256_store_si256((__m256i*)(dst + i + 32), v2);
         _mm256_store_si256((__m256i*)(dst + i + 48), v3);
+        _mm256_store_si256((__m256i*)(dst + i + 64), v4);
+        _mm256_store_si256((__m256i*)(dst + i + 80), v5);
+        _mm256_store_si256((__m256i*)(dst + i + 96), v6);
+        _mm256_store_si256((__m256i*)(dst + i + 112), v7);
     }
     for (; i < h; i += 16) {
         __m256i v = _mm256_load_si256((const __m256i*)(src + i));
@@ -1895,27 +1972,52 @@ BITCHESS_AVX2_ATTR
 inline void accFusedAVX2_12(const int16_t* __restrict src, int16_t* __restrict dst,
                             const int16_t* __restrict a0, const int16_t* __restrict s0, const int16_t* __restrict s1, int h) {
     int i = 0;
-    for (; i + 64 <= h; i += 64) {
+    for (; i + 128 <= h; i += 128) {
+        if (i + 128 < h) {
+            _mm_prefetch((const char*)(a0 + i + 128), _MM_HINT_T0);
+            _mm_prefetch((const char*)(s0 + i + 128), _MM_HINT_T0);
+            _mm_prefetch((const char*)(s1 + i + 128), _MM_HINT_T0);
+        }
         __m256i v0 = _mm256_load_si256((const __m256i*)(src + i));
         __m256i v1 = _mm256_load_si256((const __m256i*)(src + i + 16));
         __m256i v2 = _mm256_load_si256((const __m256i*)(src + i + 32));
         __m256i v3 = _mm256_load_si256((const __m256i*)(src + i + 48));
+        __m256i v4 = _mm256_load_si256((const __m256i*)(src + i + 64));
+        __m256i v5 = _mm256_load_si256((const __m256i*)(src + i + 80));
+        __m256i v6 = _mm256_load_si256((const __m256i*)(src + i + 96));
+        __m256i v7 = _mm256_load_si256((const __m256i*)(src + i + 112));
         v0 = _mm256_add_epi16(v0, _mm256_loadu_si256((const __m256i*)(a0 + i)));
         v1 = _mm256_add_epi16(v1, _mm256_loadu_si256((const __m256i*)(a0 + i + 16)));
         v2 = _mm256_add_epi16(v2, _mm256_loadu_si256((const __m256i*)(a0 + i + 32)));
         v3 = _mm256_add_epi16(v3, _mm256_loadu_si256((const __m256i*)(a0 + i + 48)));
+        v4 = _mm256_add_epi16(v4, _mm256_loadu_si256((const __m256i*)(a0 + i + 64)));
+        v5 = _mm256_add_epi16(v5, _mm256_loadu_si256((const __m256i*)(a0 + i + 80)));
+        v6 = _mm256_add_epi16(v6, _mm256_loadu_si256((const __m256i*)(a0 + i + 96)));
+        v7 = _mm256_add_epi16(v7, _mm256_loadu_si256((const __m256i*)(a0 + i + 112)));
         v0 = _mm256_sub_epi16(v0, _mm256_loadu_si256((const __m256i*)(s0 + i)));
         v1 = _mm256_sub_epi16(v1, _mm256_loadu_si256((const __m256i*)(s0 + i + 16)));
         v2 = _mm256_sub_epi16(v2, _mm256_loadu_si256((const __m256i*)(s0 + i + 32)));
         v3 = _mm256_sub_epi16(v3, _mm256_loadu_si256((const __m256i*)(s0 + i + 48)));
+        v4 = _mm256_sub_epi16(v4, _mm256_loadu_si256((const __m256i*)(s0 + i + 64)));
+        v5 = _mm256_sub_epi16(v5, _mm256_loadu_si256((const __m256i*)(s0 + i + 80)));
+        v6 = _mm256_sub_epi16(v6, _mm256_loadu_si256((const __m256i*)(s0 + i + 96)));
+        v7 = _mm256_sub_epi16(v7, _mm256_loadu_si256((const __m256i*)(s0 + i + 112)));
         v0 = _mm256_sub_epi16(v0, _mm256_loadu_si256((const __m256i*)(s1 + i)));
         v1 = _mm256_sub_epi16(v1, _mm256_loadu_si256((const __m256i*)(s1 + i + 16)));
         v2 = _mm256_sub_epi16(v2, _mm256_loadu_si256((const __m256i*)(s1 + i + 32)));
         v3 = _mm256_sub_epi16(v3, _mm256_loadu_si256((const __m256i*)(s1 + i + 48)));
+        v4 = _mm256_sub_epi16(v4, _mm256_loadu_si256((const __m256i*)(s1 + i + 64)));
+        v5 = _mm256_sub_epi16(v5, _mm256_loadu_si256((const __m256i*)(s1 + i + 80)));
+        v6 = _mm256_sub_epi16(v6, _mm256_loadu_si256((const __m256i*)(s1 + i + 96)));
+        v7 = _mm256_sub_epi16(v7, _mm256_loadu_si256((const __m256i*)(s1 + i + 112)));
         _mm256_store_si256((__m256i*)(dst + i), v0);
         _mm256_store_si256((__m256i*)(dst + i + 16), v1);
         _mm256_store_si256((__m256i*)(dst + i + 32), v2);
         _mm256_store_si256((__m256i*)(dst + i + 48), v3);
+        _mm256_store_si256((__m256i*)(dst + i + 64), v4);
+        _mm256_store_si256((__m256i*)(dst + i + 80), v5);
+        _mm256_store_si256((__m256i*)(dst + i + 96), v6);
+        _mm256_store_si256((__m256i*)(dst + i + 112), v7);
     }
     for (; i < h; i += 16) {
         __m256i v = _mm256_load_si256((const __m256i*)(src + i));
@@ -1931,31 +2033,61 @@ inline void accFusedAVX2_22(const int16_t* __restrict src, int16_t* __restrict d
                             const int16_t* __restrict a0, const int16_t* __restrict a1,
                             const int16_t* __restrict s0, const int16_t* __restrict s1, int h) {
     int i = 0;
-    for (; i + 64 <= h; i += 64) {
+    for (; i + 128 <= h; i += 128) {
+        if (i + 128 < h) {
+            _mm_prefetch((const char*)(a0 + i + 128), _MM_HINT_T0);
+            _mm_prefetch((const char*)(a1 + i + 128), _MM_HINT_T0);
+            _mm_prefetch((const char*)(s0 + i + 128), _MM_HINT_T0);
+            _mm_prefetch((const char*)(s1 + i + 128), _MM_HINT_T0);
+        }
         __m256i v0 = _mm256_load_si256((const __m256i*)(src + i));
         __m256i v1 = _mm256_load_si256((const __m256i*)(src + i + 16));
         __m256i v2 = _mm256_load_si256((const __m256i*)(src + i + 32));
         __m256i v3 = _mm256_load_si256((const __m256i*)(src + i + 48));
+        __m256i v4 = _mm256_load_si256((const __m256i*)(src + i + 64));
+        __m256i v5 = _mm256_load_si256((const __m256i*)(src + i + 80));
+        __m256i v6 = _mm256_load_si256((const __m256i*)(src + i + 96));
+        __m256i v7 = _mm256_load_si256((const __m256i*)(src + i + 112));
         v0 = _mm256_add_epi16(v0, _mm256_loadu_si256((const __m256i*)(a0 + i)));
         v1 = _mm256_add_epi16(v1, _mm256_loadu_si256((const __m256i*)(a0 + i + 16)));
         v2 = _mm256_add_epi16(v2, _mm256_loadu_si256((const __m256i*)(a0 + i + 32)));
         v3 = _mm256_add_epi16(v3, _mm256_loadu_si256((const __m256i*)(a0 + i + 48)));
+        v4 = _mm256_add_epi16(v4, _mm256_loadu_si256((const __m256i*)(a0 + i + 64)));
+        v5 = _mm256_add_epi16(v5, _mm256_loadu_si256((const __m256i*)(a0 + i + 80)));
+        v6 = _mm256_add_epi16(v6, _mm256_loadu_si256((const __m256i*)(a0 + i + 96)));
+        v7 = _mm256_add_epi16(v7, _mm256_loadu_si256((const __m256i*)(a0 + i + 112)));
         v0 = _mm256_add_epi16(v0, _mm256_loadu_si256((const __m256i*)(a1 + i)));
         v1 = _mm256_add_epi16(v1, _mm256_loadu_si256((const __m256i*)(a1 + i + 16)));
         v2 = _mm256_add_epi16(v2, _mm256_loadu_si256((const __m256i*)(a1 + i + 32)));
         v3 = _mm256_add_epi16(v3, _mm256_loadu_si256((const __m256i*)(a1 + i + 48)));
+        v4 = _mm256_add_epi16(v4, _mm256_loadu_si256((const __m256i*)(a1 + i + 64)));
+        v5 = _mm256_add_epi16(v5, _mm256_loadu_si256((const __m256i*)(a1 + i + 80)));
+        v6 = _mm256_add_epi16(v6, _mm256_loadu_si256((const __m256i*)(a1 + i + 96)));
+        v7 = _mm256_add_epi16(v7, _mm256_loadu_si256((const __m256i*)(a1 + i + 112)));
         v0 = _mm256_sub_epi16(v0, _mm256_loadu_si256((const __m256i*)(s0 + i)));
         v1 = _mm256_sub_epi16(v1, _mm256_loadu_si256((const __m256i*)(s0 + i + 16)));
         v2 = _mm256_sub_epi16(v2, _mm256_loadu_si256((const __m256i*)(s0 + i + 32)));
         v3 = _mm256_sub_epi16(v3, _mm256_loadu_si256((const __m256i*)(s0 + i + 48)));
+        v4 = _mm256_sub_epi16(v4, _mm256_loadu_si256((const __m256i*)(s0 + i + 64)));
+        v5 = _mm256_sub_epi16(v5, _mm256_loadu_si256((const __m256i*)(s0 + i + 80)));
+        v6 = _mm256_sub_epi16(v6, _mm256_loadu_si256((const __m256i*)(s0 + i + 96)));
+        v7 = _mm256_sub_epi16(v7, _mm256_loadu_si256((const __m256i*)(s0 + i + 112)));
         v0 = _mm256_sub_epi16(v0, _mm256_loadu_si256((const __m256i*)(s1 + i)));
         v1 = _mm256_sub_epi16(v1, _mm256_loadu_si256((const __m256i*)(s1 + i + 16)));
         v2 = _mm256_sub_epi16(v2, _mm256_loadu_si256((const __m256i*)(s1 + i + 32)));
         v3 = _mm256_sub_epi16(v3, _mm256_loadu_si256((const __m256i*)(s1 + i + 48)));
+        v4 = _mm256_sub_epi16(v4, _mm256_loadu_si256((const __m256i*)(s1 + i + 64)));
+        v5 = _mm256_sub_epi16(v5, _mm256_loadu_si256((const __m256i*)(s1 + i + 80)));
+        v6 = _mm256_sub_epi16(v6, _mm256_loadu_si256((const __m256i*)(s1 + i + 96)));
+        v7 = _mm256_sub_epi16(v7, _mm256_loadu_si256((const __m256i*)(s1 + i + 112)));
         _mm256_store_si256((__m256i*)(dst + i), v0);
         _mm256_store_si256((__m256i*)(dst + i + 16), v1);
         _mm256_store_si256((__m256i*)(dst + i + 32), v2);
         _mm256_store_si256((__m256i*)(dst + i + 48), v3);
+        _mm256_store_si256((__m256i*)(dst + i + 64), v4);
+        _mm256_store_si256((__m256i*)(dst + i + 80), v5);
+        _mm256_store_si256((__m256i*)(dst + i + 96), v6);
+        _mm256_store_si256((__m256i*)(dst + i + 112), v7);
     }
     for (; i < h; i += 16) {
         __m256i v = _mm256_load_si256((const __m256i*)(src + i));
@@ -1963,6 +2095,70 @@ inline void accFusedAVX2_22(const int16_t* __restrict src, int16_t* __restrict d
         v = _mm256_add_epi16(v, _mm256_loadu_si256((const __m256i*)(a1 + i)));
         v = _mm256_sub_epi16(v, _mm256_loadu_si256((const __m256i*)(s0 + i)));
         v = _mm256_sub_epi16(v, _mm256_loadu_si256((const __m256i*)(s1 + i)));
+        _mm256_store_si256((__m256i*)(dst + i), v);
+    }
+}
+
+BITCHESS_AVX2_ATTR
+inline void finnyApplyAndCopyAVX2(int16_t* __restrict feV, int16_t* __restrict dst,
+                                  const int16_t* const* addRows, int nAdd,
+                                  const int16_t* const* subRows, int nSub, int h) {
+    int i = 0;
+    for (; i + 128 <= h; i += 128) {
+        __m256i v0 = _mm256_load_si256((const __m256i*)(feV + i));
+        __m256i v1 = _mm256_load_si256((const __m256i*)(feV + i + 16));
+        __m256i v2 = _mm256_load_si256((const __m256i*)(feV + i + 32));
+        __m256i v3 = _mm256_load_si256((const __m256i*)(feV + i + 48));
+        __m256i v4 = _mm256_load_si256((const __m256i*)(feV + i + 64));
+        __m256i v5 = _mm256_load_si256((const __m256i*)(feV + i + 80));
+        __m256i v6 = _mm256_load_si256((const __m256i*)(feV + i + 96));
+        __m256i v7 = _mm256_load_si256((const __m256i*)(feV + i + 112));
+        for (int k = 0; k < nAdd; k++) {
+            const int16_t* r = addRows[k] + i;
+            if (i + 128 < h) _mm_prefetch((const char*)(r + 128), _MM_HINT_T0);
+            v0 = _mm256_add_epi16(v0, _mm256_loadu_si256((const __m256i*)(r)));
+            v1 = _mm256_add_epi16(v1, _mm256_loadu_si256((const __m256i*)(r + 16)));
+            v2 = _mm256_add_epi16(v2, _mm256_loadu_si256((const __m256i*)(r + 32)));
+            v3 = _mm256_add_epi16(v3, _mm256_loadu_si256((const __m256i*)(r + 48)));
+            v4 = _mm256_add_epi16(v4, _mm256_loadu_si256((const __m256i*)(r + 64)));
+            v5 = _mm256_add_epi16(v5, _mm256_loadu_si256((const __m256i*)(r + 80)));
+            v6 = _mm256_add_epi16(v6, _mm256_loadu_si256((const __m256i*)(r + 96)));
+            v7 = _mm256_add_epi16(v7, _mm256_loadu_si256((const __m256i*)(r + 112)));
+        }
+        for (int k = 0; k < nSub; k++) {
+            const int16_t* r = subRows[k] + i;
+            if (i + 128 < h) _mm_prefetch((const char*)(r + 128), _MM_HINT_T0);
+            v0 = _mm256_sub_epi16(v0, _mm256_loadu_si256((const __m256i*)(r)));
+            v1 = _mm256_sub_epi16(v1, _mm256_loadu_si256((const __m256i*)(r + 16)));
+            v2 = _mm256_sub_epi16(v2, _mm256_loadu_si256((const __m256i*)(r + 32)));
+            v3 = _mm256_sub_epi16(v3, _mm256_loadu_si256((const __m256i*)(r + 48)));
+            v4 = _mm256_sub_epi16(v4, _mm256_loadu_si256((const __m256i*)(r + 64)));
+            v5 = _mm256_sub_epi16(v5, _mm256_loadu_si256((const __m256i*)(r + 80)));
+            v6 = _mm256_sub_epi16(v6, _mm256_loadu_si256((const __m256i*)(r + 96)));
+            v7 = _mm256_sub_epi16(v7, _mm256_loadu_si256((const __m256i*)(r + 112)));
+        }
+        _mm256_store_si256((__m256i*)(feV + i), v0);
+        _mm256_store_si256((__m256i*)(feV + i + 16), v1);
+        _mm256_store_si256((__m256i*)(feV + i + 32), v2);
+        _mm256_store_si256((__m256i*)(feV + i + 48), v3);
+        _mm256_store_si256((__m256i*)(feV + i + 64), v4);
+        _mm256_store_si256((__m256i*)(feV + i + 80), v5);
+        _mm256_store_si256((__m256i*)(feV + i + 96), v6);
+        _mm256_store_si256((__m256i*)(feV + i + 112), v7);
+        _mm256_store_si256((__m256i*)(dst + i), v0);
+        _mm256_store_si256((__m256i*)(dst + i + 16), v1);
+        _mm256_store_si256((__m256i*)(dst + i + 32), v2);
+        _mm256_store_si256((__m256i*)(dst + i + 48), v3);
+        _mm256_store_si256((__m256i*)(dst + i + 64), v4);
+        _mm256_store_si256((__m256i*)(dst + i + 80), v5);
+        _mm256_store_si256((__m256i*)(dst + i + 96), v6);
+        _mm256_store_si256((__m256i*)(dst + i + 112), v7);
+    }
+    for (; i < h; i += 16) {
+        __m256i v = _mm256_load_si256((const __m256i*)(feV + i));
+        for (int k = 0; k < nAdd; k++) v = _mm256_add_epi16(v, _mm256_loadu_si256((const __m256i*)(addRows[k] + i)));
+        for (int k = 0; k < nSub; k++) v = _mm256_sub_epi16(v, _mm256_loadu_si256((const __m256i*)(subRows[k] + i)));
+        _mm256_store_si256((__m256i*)(feV + i), v);
         _mm256_store_si256((__m256i*)(dst + i), v);
     }
 }
@@ -2140,9 +2336,12 @@ inline int bucketedOut(const int16_t* __restrict us, const int16_t* __restrict t
     const int16_t* weights = n.outW.data() + (size_t)outputBucket * 2 * h;
     int64_t sum = 0;
 #if defined(__x86_64__) || defined(_M_X64)
-    if (n.simdOutSafe) {
-        sum = BITCHESS_HAS_AVX2 ? (int64_t)bucketedDotAVX2(us, them, weights, weights + h, h)
-                                : (int64_t)bucketedDotSSE2(us, them, weights, weights + h, h);
+    const uint8_t mode = n.simdOutMode[outputBucket];
+    if (mode == 1) {
+        sum = BITCHESS_HAS_AVX2 ? bucketedDotAVX2(us, them, weights, weights + h, h)
+                                : bucketedDotSSE2(us, them, weights, weights + h, h);
+    } else if (mode == 2 && BITCHESS_HAS_AVX2) {
+        sum = bucketedDotAVX2Wide(us, them, weights, weights + h, h);
     } else
 #endif
     {
@@ -2794,6 +2993,7 @@ struct alignas(64) Search {
     TT* tt = &ownTT;        // helpers point this at the main search's table
     Move killers[MAX_PLY + 2][2];
     int16_t hist[2][64][64];
+    int16_t pawnHist[512][6][64];    // [pawnKey & 511][piece][to]
     int16_t contHist[6][64][6][64];  // [prev piece][prev to][piece][to]
     int16_t capHist[6][64][6];       // [piece][to][victim]
     int16_t corrHist[2][16384];      // eval correction in 1/16 cp: [side to move][pawn-structure hash]
@@ -2916,22 +3116,15 @@ struct alignas(64) Search {
         }
 #if defined(__x86_64__) || defined(_M_X64)
         if (BITCHESS_HAS_AVX2 && (h % 16 == 0)) {
-            int k = 0;
-            for (; k + 4 <= nAdd; k += 4)
-                accAdd4AVX2(fe.v, addRows[k], addRows[k + 1], addRows[k + 2], addRows[k + 3], h);
-            for (; k < nAdd; k++) accAddRowAVX2(fe.v, addRows[k], h);
-            k = 0;
-            for (; k + 4 <= nSub; k += 4)
-                accSub4AVX2(fe.v, subRows[k], subRows[k + 1], subRows[k + 2], subRows[k + 3], h);
-            for (; k < nSub; k++) accSubRowAVX2(fe.v, subRows[k], h);
-        } else
-#endif
-        {
-            for (int k = 0; k < nAdd; k++)
-                for (int i = 0; i < h; i++) fe.v[i] = (int16_t)(fe.v[i] + addRows[k][i]);
-            for (int k = 0; k < nSub; k++)
-                for (int i = 0; i < h; i++) fe.v[i] = (int16_t)(fe.v[i] - subRows[k][i]);
+            if (nAdd > 0 || nSub > 0) finnyApplyAndCopyAVX2(fe.v, dst, addRows, nAdd, subRows, nSub, h);
+            else std::memcpy(dst, fe.v, (size_t)h * sizeof(int16_t));
+            return;
         }
+#endif
+        for (int k = 0; k < nAdd; k++)
+            for (int i = 0; i < h; i++) fe.v[i] = (int16_t)(fe.v[i] + addRows[k][i]);
+        for (int k = 0; k < nSub; k++)
+            for (int i = 0; i < h; i++) fe.v[i] = (int16_t)(fe.v[i] - subRows[k][i]);
         std::memcpy(dst, fe.v, (size_t)h * sizeof(int16_t));
     }
 
@@ -3249,6 +3442,7 @@ struct alignas(64) Search {
 
     void clearHeuristics() {
         std::fill(&hist[0][0][0], &hist[0][0][0] + 2 * 64 * 64, (int16_t)0);
+        std::fill(&pawnHist[0][0][0], &pawnHist[0][0][0] + 512 * 6 * 64, (int16_t)0);
         std::fill(&contHist[0][0][0][0], &contHist[0][0][0][0] + 6 * 64 * 6 * 64, (int16_t)0);
         std::fill(&capHist[0][0][0], &capHist[0][0][0] + 6 * 64 * 6, (int16_t)0);
         for (auto& row : counter) for (auto& mv : row) mv = Move();
@@ -3278,7 +3472,7 @@ struct alignas(64) Search {
         if (sameMove(m, killers[ply][1])) return 790000;
         if (cm && sameMove(m, *cm)) return 780000;
         const int p = b.mb[m.from];
-        int s = hist[b.stm][m.from][m.to];
+        int s = hist[b.stm][m.from][m.to] + pawnHist[b.pawnKey & 511][p][m.to];
         if (c1) s += c1[p][m.to];
         if (c2) s += c2[p][m.to];
         if (c4) s += c4[p][m.to] / 2;
@@ -3366,7 +3560,7 @@ struct alignas(64) Search {
             if (best >= beta) return best;
             if (best > alpha) alpha = best;
         }
-        const Board::PinCheckInfo ci = (verifyChecks && !check) ? b.computePinCheck() : b.computePinInfo();
+        const Board::PinCheckInfo ci = (verifyChecks && !check) ? b.computePinCheck(true) : b.computePinInfo(!check);
         const bool ttPseudo = hasTT && (check || !isQuiet(ttMove)) && isPseudoLegal(b, ttMove);
         MoveList ml;
         int sc[256];
@@ -3568,6 +3762,7 @@ struct alignas(64) Search {
                 int R = 3 + depth / 4 + std::min(3, (pruneEval - beta) / g_nmpDiv);
                 Board c = b;
                 c.makeNull();
+                tt->prefetch(c.key);
                 keys.push_back(c.key);
                 setChild(ply, Move(), true);
                 mvPiece[ply] = NO_PIECE; mvTo[ply] = 0;
@@ -3588,7 +3783,7 @@ struct alignas(64) Search {
             }
         }
 
-        const Board::PinCheckInfo ci = b.computePinCheck();
+        Board::PinCheckInfo ci = b.computePinInfo(!check);
 
         // ProbCut: a capture that still beats beta + margin in a reduced search will very likely beat beta at full depth.
         if ((g_feat & 262144) && !hasExcl && !check && !isPv && noMate && depth >= 5 &&
@@ -3784,13 +3979,22 @@ struct alignas(64) Search {
             legal++;
             const bool quiet = isQuiet(m);
             const bool capture = m.flags & (F_CAPTURE | F_EP);
-            const bool givesCheck = b.givesCheck(m, ci);
+            bool givesCheck = false;
+#ifdef MOVEGEN_CHECK
+            b.fillCheckInfo(ci);
+            givesCheck = b.givesCheck(m, ci);
+#else
+            if (legal > 1) {
+                b.fillCheckInfo(ci);
+                givesCheck = b.givesCheck(m, ci);
+            }
+#endif
             const int mover = b.mb[m.from];
             const int toRank = (b.stm == WHITE) ? (m.to >> 3) : (7 - (m.to >> 3));
             const bool passedPush = (mover == PAWN && toRank >= 5 && !(passedMask[b.stm][m.to] & b.pc[b.stm ^ 1][PAWN]));
             int hs = 0;  // history score of a quiet move
             if (quiet) {
-                hs = hist[b.stm][m.from][m.to];
+                hs = hist[b.stm][m.from][m.to] + pawnHist[b.pawnKey & 511][mover][m.to];
                 if (c1) hs += c1[mover][m.to];
                 if (c2) hs += c2[mover][m.to];
                 if (c4) hs += c4[mover][m.to] / 2;
@@ -3880,9 +4084,14 @@ struct alignas(64) Search {
                             r = std::max(0, std::min(1 + (!improving ? 1 : 0) - ch / 4096, newDepth - 1));
                     }
                 }
-                rawScore = -negamax(c, newDepth - r, -effAlpha - 1, -effAlpha, ply + 1, true, &m, !cutNode);
-                if (rawScore > effAlpha && r > 0)
-                    rawScore = -negamax(c, newDepth, -effAlpha - 1, -effAlpha, ply + 1, true, &m, !cutNode);
+                rawScore = -negamax(c, newDepth - r, -effAlpha - 1, -effAlpha, ply + 1, true, &m, true);
+                if (rawScore > effAlpha && r > 0) {
+                    const bool doDeeper = (ply < 2 * rootDepth && best > -(MATE - MAX_PLY) && rawScore > best + 45 + 2 * newDepth);
+                    const bool doShallower = (best > -(MATE - MAX_PLY) && rawScore < best + newDepth);
+                    const int reDepth = std::max(1, newDepth + (doDeeper ? 1 : 0) - (doShallower ? 1 : 0));
+                    if (reDepth > newDepth - r)
+                        rawScore = -negamax(c, reDepth, -effAlpha - 1, -effAlpha, ply + 1, true, &m, !cutNode);
+                }
                 if (rawScore > effAlpha && rawScore < effBeta)
                     rawScore = -negamax(c, newDepth, -effBeta, -effAlpha, ply + 1, true, &m, false);
             }
@@ -3916,6 +4125,11 @@ struct alignas(64) Search {
                         if ((g_feat & 4) && prev) counter[prev->from][prev->to] = m;
                         updateHist(hist[b.stm][m.from][m.to], bonus);
                         for (int q = 0; q < nq; q++) updateHist(hist[b.stm][quiets[q].from][quiets[q].to], -bonus);
+                        {
+                            auto& ph = pawnHist[b.pawnKey & 511];
+                            updateHist(ph[mover][m.to], bonus);
+                            for (int q = 0; q < nq; q++) updateHist(ph[b.mb[quiets[q].from]][quiets[q].to], -bonus);
+                        }
                         if (c1) {
                             updateHist(c1[mover][m.to], bonus);
                             for (int q = 0; q < nq; q++) updateHist(c1[b.mb[quiets[q].from]][quiets[q].to], -bonus);
@@ -3990,6 +4204,7 @@ struct alignas(64) Search {
         if (!isHelper) lastInfoLine.clear();
         if (g_feat & 16) {  // keep what was learned earlier in the game, but age it
             for (int16_t* p = &hist[0][0][0]; p != &hist[0][0][0] + 2 * 64 * 64; ++p) *p /= 2;
+            for (int16_t* p = &pawnHist[0][0][0]; p != &pawnHist[0][0][0] + 512 * 6 * 64; ++p) *p /= 2;
             for (int16_t* p = &contHist[0][0][0][0]; p != &contHist[0][0][0][0] + 6 * 64 * 6 * 64; ++p) *p /= 2;
             for (int16_t* p = &capHist[0][0][0]; p != &capHist[0][0][0] + 6 * 64 * 6; ++p) *p /= 2;
         } else {
@@ -4992,10 +5207,10 @@ int main(int argc, char** argv) {
         size_t cut = exe.find_last_of("/\\");
         if (cut != std::string::npos) dir = exe.substr(0, cut + 1);
         const std::string candidates[] = {
-            dir + "models/nnue_v4_h768.bin",
-            "models/nnue_v4_h768.bin",
-            dir + "nnue_v4_h768.bin",
-            "nnue_v4_h768.bin",
+            dir + "models/nnue_v6_16hm_h1024_800sb.bin",
+            "models/nnue_v6_16hm_h1024_800sb.bin",
+            dir + "nnue_v6_16hm_h1024_800sb.bin",
+            "nnue_v6_16hm_h1024_800sb.bin",
         };
         for (const auto& c : candidates) {
             if (!c.empty() && loadNNUE(c)) break;
@@ -5006,8 +5221,13 @@ int main(int argc, char** argv) {
 #endif
         }
         if (!g_useNNUE) {
-            const std::string legacy[] = { dir + "nnue.bin", "nnue.bin" };
-            for (const auto& c : legacy) {
+            const std::string fallback[] = {
+                dir + "models/nnue_v4_h768.bin",
+                "models/nnue_v4_h768.bin",
+                dir + "nnue.bin",
+                "nnue.bin",
+            };
+            for (const auto& c : fallback) {
                 if (!c.empty() && loadNNUE(c)) break;
             }
         }
