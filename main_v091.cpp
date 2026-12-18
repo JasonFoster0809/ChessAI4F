@@ -59,6 +59,16 @@ U64 fileMask[8], adjFileMask[8], passedMask[2][64], shieldMask[2][64];
 U64 lineBB[64][64], betweenBB[64][64];
 bool g_chess960 = false;
 int lmrTable[64][64];
+int g_rfpMult = 110, g_rfpImp = 60, g_fpBase = 90, g_fpImp = 105, g_fpNoImp = 75;
+int g_razorMult = 250, g_nmpDiv = 200, g_probCutMargin = 200;
+int g_lmrBase = 75, g_lmrDiv = 225, g_aspDelta = 20;
+void initLmrTable() {
+    const double base = g_lmrBase / 100.0;
+    const double div = std::max(0.5, g_lmrDiv / 100.0);
+    for (int d = 1; d < 64; d++)
+        for (int m = 1; m < 64; m++)
+            lmrTable[d][m] = (int)((base + std::log((double)d) * std::log((double)m) / div) * 1024.0);
+}
 U64 zPiece[2][6][64], zCastle[16], zEp[8], zSide;
 
 U64 rngState = 0x9E3779B97F4A7C15ULL;
@@ -206,8 +216,7 @@ void initTables() {
     for (auto& k : zCastle) k = rnd();
     for (auto& k : zEp) k = rnd();
     zSide = rnd();
-    for (int d = 1; d < 64; d++)
-        for (int m = 1; m < 64; m++) lmrTable[d][m] = (int)((0.75 + std::log((double)d) * std::log((double)m) / 2.25) * 1024.0);
+    initLmrTable();
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
     __builtin_cpu_init();
     extern bool g_hasAVX2;
@@ -3544,7 +3553,7 @@ struct alignas(64) Search {
         if (!check && !isPv && noMate) {
             // Razoring: static eval is far below alpha at shallow depth -> verify with qsearch (including quiet checks
             // at depth == 1 when the enemy king has <= 3 flight squares so sacrificial mates like 1.Qb8+! Nxb8 2.Rd8# are seen!).
-            if (!hasExcl && depth <= 3 && staticEval + 150 + 250 * depth <= alpha) {
+            if (!hasExcl && depth <= 3 && staticEval + 150 + g_razorMult * depth <= alpha) {
                 const int oppKsq = lsb(b.pc[b.stm ^ 1][KING]);
                 const bool kingBoxed = (depth == 1) && popcount(kingAtt[oppKsq] & ~b.occ[b.stm ^ 1]) <= 3;
                 const int rScore = qsearch(b, alpha, alpha + 1, ply, kingBoxed, true);
@@ -3552,10 +3561,10 @@ struct alignas(64) Search {
                 if (rScore <= alpha) return rScore;
             }
             // Reverse futility: static eval is far above beta at shallow depth -> assume fail-high.
-            if (depth <= 5 && pruneEval - 110 * depth + (improving ? 60 : 0) >= beta) return pruneEval;
+            if (depth <= 5 && pruneEval - g_rfpMult * depth + (improving ? g_rfpImp : 0) >= beta) return pruneEval;
             // Null move: give the opponent a free move; if we still beat beta, prune (with Zugzwang verification).
             if (canNull && !hasExcl && ply >= minNmpPly && depth >= 3 && pruneEval >= beta && b.hasNonPawnMaterial(b.stm)) {
-                int R = 3 + depth / 4 + std::min(3, (pruneEval - beta) / 200);
+                int R = 3 + depth / 4 + std::min(3, (pruneEval - beta) / g_nmpDiv);
                 Board c = b;
                 c.makeNull();
                 keys.push_back(c.key);
@@ -3582,8 +3591,8 @@ struct alignas(64) Search {
 
         // ProbCut: a capture that still beats beta + margin in a reduced search will very likely beat beta at full depth.
         if ((g_feat & 262144) && !hasExcl && !check && !isPv && noMate && depth >= 5 &&
-            !(ttHit && ttDepth >= depth - 3 && ttScore < beta + 200)) {
-            const int probBeta = beta + 200;
+            !(ttHit && ttDepth >= depth - 3 && ttScore < beta + g_probCutMargin)) {
+            const int probBeta = beta + g_probCutMargin;
             const int seeNeed = std::max(0, probBeta - staticEval);
             MoveList pml;
             b.genPseudo(pml, true);
@@ -3782,7 +3791,7 @@ struct alignas(64) Search {
             if (!isPv && !check && legal > 1 && best > -(MATE - MAX_PLY)) {
                 if (quiet && !givesCheck && !passedPush) {
                     if (depth <= 4 && legal >= ((g_feat & 1) ? (improving ? 6 : 3) : 4) + depth * depth) continue;  // late move pruning
-                    if (depth <= 4 && pruneEval + 90 + (improving ? 105 : 75) * depth + hs / 64 <= alpha) continue;   // history & improving-aware futility
+                    if (depth <= 4 && pruneEval + g_fpBase + (improving ? g_fpImp : g_fpNoImp) * depth + hs / 64 <= alpha) continue;   // history & improving-aware futility
                     if ((g_feat & 128) && depth <= 4 && hs < -1800 * depth) continue;     // history pruning
                     if (depth <= 3 && !see_ge(b, m, -30 * depth * depth)) continue;  // quiet SEE pruning
                 } else if (!quiet && !givesCheck && !m.promo && depth <= 4 && !see_ge(b, m, -80 * depth)) {
@@ -4177,7 +4186,7 @@ struct alignas(64) Search {
             rootDepth = d;
             std::memset(rootNodes, 0, sizeof rootNodes);
             const U64 nodes0 = nodes;
-            int alpha = -INF, beta = INF, delta = 20, score;
+            int alpha = -INF, beta = INF, delta = g_aspDelta, score;
             if (d >= 5) { alpha = std::max(-INF, prevScore - delta); beta = std::min(INF, prevScore + delta); }
             while (true) {
                 rootBest = -INF;
@@ -4432,6 +4441,17 @@ void uciLoop() {
                  "option name ScarFile type string default <empty>\n"
                  "option name HKPMatAnchor type spin default 100 min 0 max 200\n"
                  "option name EvalScale type spin default 0 min 0 max 800\n"
+                 "option name RFP_Mult type spin default 110 min 30 max 220\n"
+                 "option name RFP_Imp type spin default 60 min 0 max 150\n"
+                 "option name FP_Base type spin default 90 min 10 max 240\n"
+                 "option name FP_Imp type spin default 105 min 30 max 220\n"
+                 "option name FP_NoImp type spin default 75 min 20 max 180\n"
+                 "option name Razor_Mult type spin default 250 min 80 max 450\n"
+                 "option name NMP_Div type spin default 200 min 60 max 400\n"
+                 "option name ProbCut_Margin type spin default 200 min 60 max 400\n"
+                 "option name LMR_Base type spin default 75 min 10 max 180\n"
+                 "option name LMR_Div type spin default 225 min 100 max 400\n"
+                 "option name Asp_Delta type spin default 20 min 5 max 60\n"
                  "option name EvalFile type string default models/nnue_v4_h768.bin\n"
                  "option name EvalFile2 type string default <empty>\n"
                  "option name UseNNUE type check default true\n"
@@ -4481,6 +4501,17 @@ void uciLoop() {
                     searcher.ownTT.clear();
                 }
             }
+            else if (name == "RFP_Mult" && !value.empty()) g_rfpMult = std::max(30, std::min(220, std::stoi(value)));
+            else if (name == "RFP_Imp" && !value.empty()) g_rfpImp = std::max(0, std::min(150, std::stoi(value)));
+            else if (name == "FP_Base" && !value.empty()) g_fpBase = std::max(10, std::min(240, std::stoi(value)));
+            else if (name == "FP_Imp" && !value.empty()) g_fpImp = std::max(30, std::min(220, std::stoi(value)));
+            else if (name == "FP_NoImp" && !value.empty()) g_fpNoImp = std::max(20, std::min(180, std::stoi(value)));
+            else if (name == "Razor_Mult" && !value.empty()) g_razorMult = std::max(80, std::min(450, std::stoi(value)));
+            else if (name == "NMP_Div" && !value.empty()) g_nmpDiv = std::max(60, std::min(400, std::stoi(value)));
+            else if (name == "ProbCut_Margin" && !value.empty()) g_probCutMargin = std::max(60, std::min(400, std::stoi(value)));
+            else if (name == "LMR_Base" && !value.empty()) { g_lmrBase = std::max(10, std::min(180, std::stoi(value))); initLmrTable(); }
+            else if (name == "LMR_Div" && !value.empty()) { g_lmrDiv = std::max(100, std::min(400, std::stoi(value))); initLmrTable(); }
+            else if (name == "Asp_Delta" && !value.empty()) g_aspDelta = std::max(5, std::min(60, std::stoi(value)));
             else if (name == "HKPMatAnchor" && !value.empty()) {
                 g_hkpMatAnchor = std::max(0, std::min(200, std::stoi(value)));
                 searcher.ownTT.clear();
