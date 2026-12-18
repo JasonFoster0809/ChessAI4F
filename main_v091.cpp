@@ -367,6 +367,18 @@ struct Board {
             if (p == KNIGHT || p == BISHOP || p == KING) minorKey ^= zPiece[c][p][sq];
         }
     }
+    void movePiece(int c, int p, int from, int to) {
+        const U64 ft = bit(from) | bit(to);
+        pc[c][p] ^= ft; occ[c] ^= ft; all ^= ft;
+        mb[from] = NO_PIECE; mb[to] = (uint8_t)p;
+        const U64 zk = zPiece[c][p][from] ^ zPiece[c][p][to];
+        key ^= zk;
+        if (p == PAWN) pawnKey ^= zk;
+        else {
+            nonPawnKey[c] ^= zk;
+            if (p == KNIGHT || p == BISHOP || p == KING) minorKey ^= zk;
+        }
+    }
 
     bool setFen(const std::string& fen) {
         *this = Board();
@@ -457,8 +469,10 @@ struct Board {
         if (pawnAtt[by ^ 1][sq] & pc[by][PAWN]) return true;
         if (knightAtt[sq] & pc[by][KNIGHT]) return true;
         if (kingAtt[sq] & pc[by][KING]) return true;
-        if (bishopAtt(sq, occ) & (pc[by][BISHOP] | pc[by][QUEEN])) return true;
-        if (rookAtt(sq, occ) & (pc[by][ROOK] | pc[by][QUEEN])) return true;
+        const U64 diag = pc[by][BISHOP] | pc[by][QUEEN];
+        if ((bishopEmptyAtt[sq] & diag) && (bishopAtt(sq, occ) & diag)) return true;
+        const U64 orth = pc[by][ROOK] | pc[by][QUEEN];
+        if ((rookEmptyAtt[sq] & orth) && (rookAtt(sq, occ) & orth)) return true;
         return false;
     }
 
@@ -482,14 +496,15 @@ struct Board {
         const int us = stm, them = us ^ 1;
         PinCheckInfo ci;
         ci.ksq = lsb(pc[us][KING]);
+        const U64 diag = pc[them][BISHOP] | pc[them][QUEEN];
+        const U64 orth = pc[them][ROOK]   | pc[them][QUEEN];
         if (!knownNotCheck) {
             ci.checkers = (pawnAtt[us][ci.ksq] & pc[them][PAWN]) |
-                          (knightAtt[ci.ksq] & pc[them][KNIGHT]) |
-                          (bishopAtt(ci.ksq, all) & (pc[them][BISHOP] | pc[them][QUEEN])) |
-                          (rookAtt(ci.ksq, all)   & (pc[them][ROOK]   | pc[them][QUEEN]));
+                          (knightAtt[ci.ksq] & pc[them][KNIGHT]);
+            if (bishopEmptyAtt[ci.ksq] & diag) ci.checkers |= bishopAtt(ci.ksq, all) & diag;
+            if (rookEmptyAtt[ci.ksq]   & orth) ci.checkers |= rookAtt(ci.ksq, all) & orth;
         }
-        U64 snipers = ((bishopEmptyAtt[ci.ksq] & (pc[them][BISHOP] | pc[them][QUEEN])) |
-                       (rookEmptyAtt[ci.ksq]   & (pc[them][ROOK]   | pc[them][QUEEN]))) & ~ci.checkers;
+        U64 snipers = ((bishopEmptyAtt[ci.ksq] & diag) | (rookEmptyAtt[ci.ksq] & orth)) & ~ci.checkers;
         while (snipers) {
             const int s = popLsb(snipers);
             const U64 b = betweenBB[ci.ksq][s] & all;
@@ -598,9 +613,11 @@ struct Board {
             removePiece(us, ROOK, m.to);
             addPiece(us, KING, kTo);
             addPiece(us, ROOK, rTo);
+        } else if (!m.promo) {
+            movePiece(us, p, m.from, m.to);
         } else {
             removePiece(us, p, m.from);
-            addPiece(us, m.promo ? m.promo : p, m.to);
+            addPiece(us, m.promo, m.to);
         }
         ep = (m.flags & F_DOUBLE) ? (m.from + m.to) / 2 : -1;
         castling &= g_castle.mask[m.from] & g_castle.mask[m.to];
@@ -2993,15 +3010,15 @@ struct alignas(64) Search {
     TT* tt = &ownTT;        // helpers point this at the main search's table
     Move killers[MAX_PLY + 2][2];
     int16_t hist[2][64][64];
-    int16_t pawnHist[512][6][64];    // [pawnKey & 511][piece][to]
-    int16_t contHist[6][64][6][64];  // [prev piece][prev to][piece][to]
-    int16_t capHist[6][64][6];       // [piece][to][victim]
+    int16_t pawnHist[512][2][6][64]; // [pawnKey & 511][stm][piece][to]
+    int16_t contHist[12][64][6][64]; // [prevColor*6 + prevPiece][prev to][piece][to]
+    int16_t capHist[2][6][64][6];    // [stm][piece][to][victim]
     int16_t corrHist[2][16384];      // eval correction in 1/16 cp: [side to move][pawn-structure hash]
     int16_t minorCorr[2][16384];     // [side to move][minor-piece + king hash]
     int16_t nonPawnCorr[2][2][16384]; // [side to move][piece color][non-pawn hash]
     int16_t prevCorr[2][6][64];      // [side to move][prev piece][prev to]
     int16_t prev2Corr[2][6][64];     // [side to move][2-ply prev piece][2-ply prev to]
-    Move counter[64][64];            // refutation of the opponent's previous move (indexed by its from/to)
+    Move counter[2][64][64];         // refutation of opponent's previous move [stm][from][to]
     int evalStack[MAX_PLY + 4];      // static eval per ply (-INF while in check): used for "improving"
     int dblExt[MAX_PLY + 4] = {};    // double-extension count along current search path
     int mvPiece[MAX_PLY + 4], mvTo[MAX_PLY + 4];  // piece / target square of the move made at each ply (NO_PIECE = null)
@@ -3442,10 +3459,10 @@ struct alignas(64) Search {
 
     void clearHeuristics() {
         std::fill(&hist[0][0][0], &hist[0][0][0] + 2 * 64 * 64, (int16_t)0);
-        std::fill(&pawnHist[0][0][0], &pawnHist[0][0][0] + 512 * 6 * 64, (int16_t)0);
-        std::fill(&contHist[0][0][0][0], &contHist[0][0][0][0] + 6 * 64 * 6 * 64, (int16_t)0);
-        std::fill(&capHist[0][0][0], &capHist[0][0][0] + 6 * 64 * 6, (int16_t)0);
-        for (auto& row : counter) for (auto& mv : row) mv = Move();
+        std::fill(&pawnHist[0][0][0][0], &pawnHist[0][0][0][0] + 512 * 2 * 6 * 64, (int16_t)0);
+        std::fill(&contHist[0][0][0][0], &contHist[0][0][0][0] + 12 * 64 * 6 * 64, (int16_t)0);
+        std::fill(&capHist[0][0][0][0], &capHist[0][0][0][0] + 2 * 6 * 64 * 6, (int16_t)0);
+        for (auto& side : counter) for (auto& row : side) for (auto& mv : row) mv = Move();
         std::fill(&corrHist[0][0], &corrHist[0][0] + 2 * 16384, (int16_t)0);
         std::fill(&minorCorr[0][0], &minorCorr[0][0] + 2 * 16384, (int16_t)0);
         std::fill(&nonPawnCorr[0][0][0], &nonPawnCorr[0][0][0] + 2 * 2 * 16384, (int16_t)0);
@@ -3463,7 +3480,7 @@ struct alignas(64) Search {
             int victim = (m.flags & F_EP) ? PAWN : b.mb[m.to];
             int mover = b.mb[m.from];
             int mvv = ord[victim] * 100 - ord[mover];
-            if (g_feat & 64) mvv += capHist[mover][m.to][victim] / 32;
+            if (g_feat & 64) mvv += capHist[b.stm][mover][m.to][victim] / 32;
             // Defer see_ge() until pick-time; 1,000,000 band cleanly separates captures from all quiets.
             return 1000000 + mvv + (m.promo ? 50000 : 0);
         }
@@ -3472,7 +3489,7 @@ struct alignas(64) Search {
         if (sameMove(m, killers[ply][1])) return 790000;
         if (cm && sameMove(m, *cm)) return 780000;
         const int p = b.mb[m.from];
-        int s = hist[b.stm][m.from][m.to] + pawnHist[b.pawnKey & 511][p][m.to];
+        int s = hist[b.stm][m.from][m.to] + pawnHist[b.pawnKey & 511][b.stm][p][m.to];
         if (c1) s += c1[p][m.to];
         if (c2) s += c2[p][m.to];
         if (c4) s += c4[p][m.to] / 2;
@@ -3654,7 +3671,7 @@ struct alignas(64) Search {
 
     // `excluded` (singular-extension verification search): that move is skipped and nothing is written to the TT.
     int negamax(const Board& b, int depth, int alpha, int beta, int ply, bool canNull = true, const Move* prev = nullptr,
-                bool cutNode = false, Move excluded = Move()) {
+                bool cutNode = false, Move excluded = Move(), int8_t knownCheck = -1) {
         pvLen[ply] = ply;
         ast[ply].bd = &b;
         if ((nodes++ & 1023) == 0) checkTime();
@@ -3662,7 +3679,7 @@ struct alignas(64) Search {
         const bool hasExcl = excluded.from != excluded.to;
         if (ply == 0) dblExt[0] = 0;
         else if (!hasExcl) dblExt[ply] = dblExt[ply - 1];
-        const bool check = b.inCheck(b.stm);
+        const bool check = (knownCheck >= 0) ? (knownCheck != 0) : b.inCheck(b.stm);
         if (ply > 0) {
             if (isRepetition(b)) return drawScore(b);
             if (b.half >= 100) {
@@ -3730,8 +3747,8 @@ struct alignas(64) Search {
                 }
             }
         }
-        // Internal iterative reduction: no hash move means this node is probably not important.
-        if (!hasTT && depth >= 4 && !check) depth--;
+        // Internal iterative reduction: no hash move or shallow TT entry on PV/cut nodes -> reduce 1 ply.
+        if ((!hasTT || ttDepth < depth - 3) && (isPv || cutNode) && depth >= 4 && !check) depth--;
 
         const bool noMate = beta < MATE - MAX_PLY && alpha > -(MATE - MAX_PLY);
         int staticEval = check ? -INF : eval(b, ply, ttRawEval, &rawEv);
@@ -3766,7 +3783,7 @@ struct alignas(64) Search {
                 keys.push_back(c.key);
                 setChild(ply, Move(), true);
                 mvPiece[ply] = NO_PIECE; mvTo[ply] = 0;
-                int score = -negamax(c, depth - 1 - R, -beta, -beta + 1, ply + 1, false, nullptr, !cutNode);
+                int score = -negamax(c, depth - 1 - R, -beta, -beta + 1, ply + 1, false, nullptr, !cutNode, Move(), 0);
                 keys.pop_back();
                 if (stopped) return 0;
                 if (score >= beta) {
@@ -3775,7 +3792,7 @@ struct alignas(64) Search {
                     if (minNmpPly > 0 || (depth < 12 && (depth < 8 || nonPawns >= 2))) return nmpScore;
                     // Verification search on the real board to guard against endgame Zugzwang.
                     minNmpPly = ply + 3 * std::max(0, depth - 1 - R) / 4;
-                    const int v = negamax(b, std::max(1, depth - 1 - R), beta - 1, beta, ply, false, prev, false);
+                    const int v = negamax(b, std::max(1, depth - 1 - R), beta - 1, beta, ply, false, prev, false, Move(), 0);
                     minNmpPly = 0;
                     if (stopped) return 0;
                     if (v >= beta) return nmpScore;
@@ -3819,19 +3836,20 @@ struct alignas(64) Search {
             }
         }
 
-        // Continuation-history tables of the moves 1, 2, and 4 plies back.
+        // Continuation-history tables of the moves 1, 2, and 4 plies back (color-indexed).
         int16_t (*c1)[64] = nullptr;
         int16_t (*c2)[64] = nullptr;
         int16_t (*c4)[64] = nullptr;
         if (g_feat & 32) {
-            if (ply >= 1 && mvPiece[ply - 1] != NO_PIECE) c1 = contHist[mvPiece[ply - 1]][mvTo[ply - 1]];
-            if (ply >= 2 && mvPiece[ply - 2] != NO_PIECE) c2 = contHist[mvPiece[ply - 2]][mvTo[ply - 2]];
-            if (ply >= 4 && mvPiece[ply - 4] != NO_PIECE) c4 = contHist[mvPiece[ply - 4]][mvTo[ply - 4]];
+            const int opp = b.stm ^ 1;
+            if (ply >= 1 && mvPiece[ply - 1] != NO_PIECE) c1 = contHist[opp * 6 + mvPiece[ply - 1]][mvTo[ply - 1]];
+            if (ply >= 2 && mvPiece[ply - 2] != NO_PIECE) c2 = contHist[b.stm * 6 + mvPiece[ply - 2]][mvTo[ply - 2]];
+            if (ply >= 4 && mvPiece[ply - 4] != NO_PIECE) c4 = contHist[b.stm * 6 + mvPiece[ply - 4]][mvTo[ply - 4]];
         }
 
         Move cmv;
         bool hasCm = false;
-        if ((g_feat & 4) && prev) { cmv = counter[prev->from][prev->to]; hasCm = cmv.from != cmv.to; }
+        if ((g_feat & 4) && prev) { cmv = counter[b.stm][prev->from][prev->to]; hasCm = cmv.from != cmv.to; }
 
         // Staged move generation (ply > 0): TT move -> good captures/promotions -> quiets -> bad captures.
         // Skips generating and scoring all quiet moves whenever the hash move or a winning capture cuts off!
@@ -3994,7 +4012,7 @@ struct alignas(64) Search {
             const bool passedPush = (mover == PAWN && toRank >= 5 && !(passedMask[b.stm][m.to] & b.pc[b.stm ^ 1][PAWN]));
             int hs = 0;  // history score of a quiet move
             if (quiet) {
-                hs = hist[b.stm][m.from][m.to] + pawnHist[b.pawnKey & 511][mover][m.to];
+                hs = hist[b.stm][m.from][m.to] + pawnHist[b.pawnKey & 511][b.stm][mover][m.to];
                 if (c1) hs += c1[mover][m.to];
                 if (c2) hs += c2[mover][m.to];
                 if (c4) hs += c4[mover][m.to] / 2;
@@ -4003,15 +4021,16 @@ struct alignas(64) Search {
             // Shallow/medium-depth pruning using lmrDepth (runs BEFORE Board copy-make!).
             if (!isPv && !check && legal > 1 && best > -(MATE - MAX_PLY)) {
                 if (quiet && !givesCheck && !passedPush) {
-                    const int lmrR = (depth >= 3 && legal > 2) ? ((lmrTable[std::min(depth, 63)][std::min(legal, 63)] + 512) >> 10) : 0;
+                    const int lmrR = (depth >= 2 && legal > 1) ? ((lmrTable[std::min(depth, 63)][std::min(legal, 63)] + 512) >> 10) : 0;
                     const int lmrDepth = std::max(1, depth - lmrR);
-                    if (depth <= 5 && legal >= ((g_feat & 1) ? (improving ? 6 : 3) : 4) + depth * depth) continue;  // late move pruning
+                    if (depth <= 5 && legal >= 3 + (depth * depth) / (2 - (int)improving)) continue;  // sharper LMP
                     if (lmrDepth <= 5 && pruneEval + g_fpBase + (improving ? g_fpImp : g_fpNoImp) * lmrDepth + hs / 64 <= alpha) continue;   // lmrDepth & history-aware futility
                     if ((g_feat & 128) && lmrDepth <= 4 && hs < -1800 * lmrDepth) continue;     // lmrDepth-aware history pruning
                     if (lmrDepth <= 4 && !see_ge(b, m, -30 * lmrDepth * lmrDepth)) continue;  // lmrDepth-aware quiet SEE pruning
                 } else if (!quiet && !givesCheck && !m.promo && depth <= 5) {
                     const int victim = (m.flags & F_EP) ? PAWN : b.mb[m.to];
-                    const int ch = (g_feat & 64) ? (int)capHist[mover][m.to][victim] : 0;
+                    const int ch = (g_feat & 64) ? (int)capHist[b.stm][mover][m.to][victim] : 0;
+                    if (depth <= 4 && pruneEval + SEE_VAL[victim] + 150 * depth + ch / 32 <= alpha) continue;  // capture futility pruning
                     if (!see_ge(b, m, -80 * depth - ch / 32)) continue;  // capHist-aware capture SEE pruning
                 }
             }
@@ -4020,7 +4039,7 @@ struct alignas(64) Search {
             int ext = 0;
             if (singularOK && sameMove(m, ttMove)) {
                 const int sBeta = ttScore - 2 * depth;
-                const int s = negamax(b, (depth - 1) / 2, sBeta - 1, sBeta, ply, false, prev, cutNode, m);
+                const int s = negamax(b, (depth - 1) / 2, sBeta - 1, sBeta, ply, false, prev, cutNode, m, (int8_t)check);
                 if (stopped) return 0;
                 if (s < sBeta) {
                     ext = (!isPv && s < sBeta - 25 && dblExt[ply] < 6) ? 2 : 1;
@@ -4048,15 +4067,17 @@ struct alignas(64) Search {
             const int effBeta  = (mBias == 0 || beta  >=  (MATE - MAX_PLY)) ? beta  : (beta  - mBias);
             int rawScore;
             const int newDepth = depth - 1 + ext;
+            const int8_t childCheck = (legal > 1) ? (int8_t)givesCheck : -1;
             if (legal == 1) {
-                rawScore = -negamax(c, newDepth, -effBeta, -effAlpha, ply + 1, true, &m, isPv ? false : !cutNode);
+                rawScore = -negamax(c, newDepth, -effBeta, -effAlpha, ply + 1, true, &m, isPv ? false : !cutNode, Move(), childCheck);
             } else {
                 // High-resolution (1024-scaled) LMR for quiet and late losing captures, then PVS zero-window search.
                 int r = 0;
-                if (depth >= 3 && legal > (isPv ? 3 : 2) && !check && !givesCheck) {
+                if (depth >= 2 && legal > 1 && !check) {
                     if (quiet) {
                         int r1024 = lmrTable[std::min(depth, 63)][std::min(legal, 63)];
                         if (ttPv) r1024 -= 1024;
+                        if (givesCheck) r1024 -= 1024;
                         if ((g_feat & 1) && !improving) r1024 += 1024;
                         if (g_feat & 2) r1024 -= std::max(-2048, std::min(2048, hs / 4));
                         if ((g_feat & 512) && cutNode) r1024 += 1024;
@@ -4077,23 +4098,20 @@ struct alignas(64) Search {
                         }
                         if (hasTT && (ttMove.flags & (F_CAPTURE | F_EP))) r1024 += 1024;
                         r = std::max(0, std::min((r1024 + 512) >> 10, newDepth - 1));
-                    } else if (!isPv && !m.promo && depth >= 4 && legal > 4) {
+                    } else if (!isPv && !givesCheck && !m.promo && depth >= 4 && legal > 4) {
                         const int victim = (m.flags & F_EP) ? PAWN : b.mb[m.to];
-                        const int ch = (g_feat & 64) ? (int)capHist[mover][m.to][victim] : 0;
+                        const int ch = (g_feat & 64) ? (int)capHist[b.stm][mover][m.to][victim] : 0;
                         if (ch < 2048 && !see_ge(b, m, 1))
                             r = std::max(0, std::min(1 + (!improving ? 1 : 0) - ch / 4096, newDepth - 1));
                     }
                 }
-                rawScore = -negamax(c, newDepth - r, -effAlpha - 1, -effAlpha, ply + 1, true, &m, true);
+                rawScore = -negamax(c, newDepth - r, -effAlpha - 1, -effAlpha, ply + 1, true, &m, true, Move(), childCheck);
                 if (rawScore > effAlpha && r > 0) {
                     const bool doDeeper = (ply < 2 * rootDepth && best > -(MATE - MAX_PLY) && rawScore > best + 45 + 2 * newDepth);
-                    const bool doShallower = (best > -(MATE - MAX_PLY) && rawScore < best + newDepth);
-                    const int reDepth = std::max(1, newDepth + (doDeeper ? 1 : 0) - (doShallower ? 1 : 0));
-                    if (reDepth > newDepth - r)
-                        rawScore = -negamax(c, reDepth, -effAlpha - 1, -effAlpha, ply + 1, true, &m, !cutNode);
+                    rawScore = -negamax(c, newDepth + (doDeeper ? 1 : 0), -effAlpha - 1, -effAlpha, ply + 1, true, &m, !cutNode, Move(), childCheck);
                 }
                 if (rawScore > effAlpha && rawScore < effBeta)
-                    rawScore = -negamax(c, newDepth, -effBeta, -effAlpha, ply + 1, true, &m, false);
+                    rawScore = -negamax(c, newDepth, -effBeta, -effAlpha, ply + 1, true, &m, false, Move(), childCheck);
             }
             const bool directRep = (!stopped && rawScore == drawScore(b)) && isRepetition(c);
             int score = rawScore;
@@ -4119,35 +4137,36 @@ struct alignas(64) Search {
                     pvLen[ply] = std::max(ply + 1, pvLen[ply + 1]);
                 }
                 if (alpha >= beta) {
-                    const int bonus = std::min(depth * depth * 28, 1500);
+                    const int bonus = std::max(50, std::min(300 * depth - 250, 2100));
+                    const int malus = std::max(50, std::min(250 * depth - 150, 1800));
                     if (quiet) {
                         if (!sameMove(killers[ply][0], m)) { killers[ply][1] = killers[ply][0]; killers[ply][0] = m; }
-                        if ((g_feat & 4) && prev) counter[prev->from][prev->to] = m;
+                        if ((g_feat & 4) && prev) counter[b.stm][prev->from][prev->to] = m;
                         updateHist(hist[b.stm][m.from][m.to], bonus);
-                        for (int q = 0; q < nq; q++) updateHist(hist[b.stm][quiets[q].from][quiets[q].to], -bonus);
+                        for (int q = 0; q < nq; q++) updateHist(hist[b.stm][quiets[q].from][quiets[q].to], -malus);
                         {
-                            auto& ph = pawnHist[b.pawnKey & 511];
+                            auto& ph = pawnHist[b.pawnKey & 511][b.stm];
                             updateHist(ph[mover][m.to], bonus);
-                            for (int q = 0; q < nq; q++) updateHist(ph[b.mb[quiets[q].from]][quiets[q].to], -bonus);
+                            for (int q = 0; q < nq; q++) updateHist(ph[b.mb[quiets[q].from]][quiets[q].to], -malus);
                         }
                         if (c1) {
                             updateHist(c1[mover][m.to], bonus);
-                            for (int q = 0; q < nq; q++) updateHist(c1[b.mb[quiets[q].from]][quiets[q].to], -bonus);
+                            for (int q = 0; q < nq; q++) updateHist(c1[b.mb[quiets[q].from]][quiets[q].to], -malus);
                         }
                         if (c2) {
                             updateHist(c2[mover][m.to], bonus);
-                            for (int q = 0; q < nq; q++) updateHist(c2[b.mb[quiets[q].from]][quiets[q].to], -bonus);
+                            for (int q = 0; q < nq; q++) updateHist(c2[b.mb[quiets[q].from]][quiets[q].to], -malus);
                         }
                         if (c4) {
-                            const int b4 = bonus / 2;
+                            const int b4 = bonus / 2, m4 = malus / 2;
                             updateHist(c4[mover][m.to], b4);
-                            for (int q = 0; q < nq; q++) updateHist(c4[b.mb[quiets[q].from]][quiets[q].to], -b4);
+                            for (int q = 0; q < nq; q++) updateHist(c4[b.mb[quiets[q].from]][quiets[q].to], -m4);
                         }
                     }
                     if (g_feat & 64) {
-                        if (capture) updateHist(capHist[mover][m.to][(m.flags & F_EP) ? PAWN : b.mb[m.to]], bonus);
+                        if (capture) updateHist(capHist[b.stm][mover][m.to][(m.flags & F_EP) ? PAWN : b.mb[m.to]], bonus);
                         for (int q = 0; q < nc; q++)
-                            updateHist(capHist[b.mb[capsTried[q].from]][capsTried[q].to][(capsTried[q].flags & F_EP) ? PAWN : b.mb[capsTried[q].to]], -bonus);
+                            updateHist(capHist[b.stm][b.mb[capsTried[q].from]][capsTried[q].to][(capsTried[q].flags & F_EP) ? PAWN : b.mb[capsTried[q].to]], -malus);
                     }
                     break;
                 }
@@ -4204,9 +4223,9 @@ struct alignas(64) Search {
         if (!isHelper) lastInfoLine.clear();
         if (g_feat & 16) {  // keep what was learned earlier in the game, but age it
             for (int16_t* p = &hist[0][0][0]; p != &hist[0][0][0] + 2 * 64 * 64; ++p) *p /= 2;
-            for (int16_t* p = &pawnHist[0][0][0]; p != &pawnHist[0][0][0] + 512 * 6 * 64; ++p) *p /= 2;
-            for (int16_t* p = &contHist[0][0][0][0]; p != &contHist[0][0][0][0] + 6 * 64 * 6 * 64; ++p) *p /= 2;
-            for (int16_t* p = &capHist[0][0][0]; p != &capHist[0][0][0] + 6 * 64 * 6; ++p) *p /= 2;
+            for (int16_t* p = &pawnHist[0][0][0][0]; p != &pawnHist[0][0][0][0] + 512 * 2 * 6 * 64; ++p) *p /= 2;
+            for (int16_t* p = &contHist[0][0][0][0]; p != &contHist[0][0][0][0] + 12 * 64 * 6 * 64; ++p) *p /= 2;
+            for (int16_t* p = &capHist[0][0][0][0]; p != &capHist[0][0][0][0] + 2 * 6 * 64 * 6; ++p) *p /= 2;
         } else {
             clearHeuristics();
         }
@@ -4936,23 +4955,20 @@ void uciLoop() {
                                                 " pv " + moveStr(m);
                         emit(searcher.lastInfoLine);
                     } else if (threads.size() > 1) {
-                        int64_t votes[64][64] = {};
-                        int maxDepthForMove[64][64] = {};
+                        int64_t votes[64][64][6] = {};
                         for (size_t idx = 0; idx < threads.size(); idx++) {
                             const Search* th = threads[idx];
                             const Move cm = th->completedMove;
                             const int64_t w = (int64_t)(th->completedScore - minScore + 14) * std::max(1, th->completedDepth)
                                               + (idx == 0 ? 2 * th->completedDepth : 0);
-                            votes[cm.from][cm.to] += w;
-                            maxDepthForMove[cm.from][cm.to] = std::max(maxDepthForMove[cm.from][cm.to], th->completedDepth);
+                            votes[cm.from][cm.to][cm.promo] += w;
                         }
-                        int64_t bestVotes = votes[m.from][m.to];
+                        int64_t bestVotes = votes[m.from][m.to][m.promo];
                         for (const Search* th : threads) {
                             const Move cm = th->completedMove;
                             if (searcher.rootScar[cm.from][cm.to][cm.promo] < 0) continue;
-                            if (votes[cm.from][cm.to] > bestVotes &&
-                                maxDepthForMove[cm.from][cm.to] > searcher.completedDepth) {
-                                bestVotes = votes[cm.from][cm.to];
+                            if (votes[cm.from][cm.to][cm.promo] > bestVotes) {
+                                bestVotes = votes[cm.from][cm.to][cm.promo];
                                 m = cm;
                             }
                         }
