@@ -59,9 +59,9 @@ U64 fileMask[8], adjFileMask[8], passedMask[2][64], shieldMask[2][64];
 U64 lineBB[64][64], betweenBB[64][64];
 bool g_chess960 = false;
 int lmrTable[64][64];
-int g_rfpMult = 110, g_rfpImp = 60, g_fpBase = 90, g_fpImp = 105, g_fpNoImp = 75;
-int g_razorMult = 250, g_nmpDiv = 200, g_probCutMargin = 200;
-int g_lmrBase = 75, g_lmrDiv = 225, g_aspDelta = 20;
+int g_rfpMult = 116, g_rfpImp = 64, g_fpBase = 96, g_fpImp = 97, g_fpNoImp = 73;
+int g_razorMult = 239, g_nmpDiv = 202, g_probCutMargin = 203;
+int g_lmrBase = 73, g_lmrDiv = 226, g_aspDelta = 20;
 void initLmrTable() {
     const double base = g_lmrBase / 100.0;
     const double div = std::max(0.5, g_lmrDiv / 100.0);
@@ -314,7 +314,7 @@ struct HKP64NNUE {
 HKP64NNUE g_hkp64;
 bool g_useHKP64 = false;
 int g_hkpMatAnchor = 100;
-int g_evalScale = 0;  // 0 = use network header scale (400); >0 overrides bucketed NNUE eval scale (100..800)
+int g_evalScale = 187;  // 0 = use network header scale (400); >0 overrides bucketed NNUE eval scale (100..800)
 bool g_useNNUE = false;
 uint32_t g_nnGen = 1;  // bumped whenever the net changes or is toggled: invalidates accumulators already built
 std::string g_nnueInfo = "NNUE not loaded (using handcrafted eval)";
@@ -1595,7 +1595,7 @@ __asm__(
     ".balign 16\n"
     ".global " BIT_ASM_SYM(g_embedded_nnue_start) "\n"
     BIT_ASM_SYM(g_embedded_nnue_start) ":\n"
-    ".incbin \"models/nnue_v4_h768.bin\"\n"
+    ".incbin \"models/nnue_v6_16hm_h1024_800sb.bin\"\n"
     ".global " BIT_ASM_SYM(g_embedded_nnue_end) "\n"
     BIT_ASM_SYM(g_embedded_nnue_end) ":\n"
     ".text\n"
@@ -1616,7 +1616,7 @@ bool loadEmbeddedNNUE() {
     std::istream is(&mb);
     BucketedNNUE loaded;
     if (!loadBucketedNNUEStream(is, static_cast<std::streamoff>(end - begin), loaded)) return false;
-    activateBucketedNNUE(std::move(loaded), "embedded (models/nnue_v4_h768.bin)");
+    activateBucketedNNUE(std::move(loaded), "embedded (models/nnue_v6_16hm_h1024_800sb.bin)");
     return true;
 }
 #endif
@@ -2512,9 +2512,10 @@ inline std::string formatScoreAndWdl(int sc, int pieceCount) {
             out += (sc > 0) ? " wdl 1000 0 0" : " wdl 0 0 1000";
         return out;
     }
-    // Normalize internal SCALE=400 centipawns (~1.72x inflated) to modern Stockfish UCI display scale (~1.00 = +100 cp).
+    // Normalize internal centipawns relative to g_evalScale (~1.00 = +100 cp; matches 0.58x at legacy SCALE=400).
     const int rawCp = std::max(-20000, std::min(20000, sc));
-    const int cp = (rawCp * 58) / 100;
+    const int dispScale = (g_evalScale > 0) ? g_evalScale : 400;
+    const int cp = (rawCp * 232) / dispScale;
     out = "score cp " + std::to_string(cp);
     if (g_showWdl) {
         const int m = std::max(8, std::min(32, pieceCount));
@@ -4443,7 +4444,7 @@ void uciLoop() {
         std::string cmd;
         is >> cmd;
         if (cmd == "uci") {
-            emit("id name BitChess 0.9.7\nid author you\noption name Hash type spin default 32 min 1 max 32768\n"
+            emit("id name BitChess 1.0\nid author you\noption name Hash type spin default 32 min 1 max 32768\n"
                  "option name Threads type spin default 1 min 1 max 64\n"
                  "option name Ponder type check default false\n"
                  "option name UCI_ShowWDL type check default true\n"
@@ -4455,19 +4456,19 @@ void uciLoop() {
                  "option name Aggression type spin default 0 min 0 max 200\n"
                  "option name ScarFile type string default <empty>\n"
                  "option name HKPMatAnchor type spin default 100 min 0 max 200\n"
-                 "option name EvalScale type spin default 0 min 0 max 800\n"
-                 "option name RFP_Mult type spin default 110 min 30 max 220\n"
-                 "option name RFP_Imp type spin default 60 min 0 max 150\n"
-                 "option name FP_Base type spin default 90 min 10 max 240\n"
-                 "option name FP_Imp type spin default 105 min 30 max 220\n"
-                 "option name FP_NoImp type spin default 75 min 20 max 180\n"
-                 "option name Razor_Mult type spin default 250 min 80 max 450\n"
-                 "option name NMP_Div type spin default 200 min 60 max 400\n"
-                 "option name ProbCut_Margin type spin default 200 min 60 max 400\n"
-                 "option name LMR_Base type spin default 75 min 10 max 180\n"
-                 "option name LMR_Div type spin default 225 min 100 max 400\n"
+                 "option name EvalScale type spin default 187 min 0 max 800\n"
+                 "option name RFP_Mult type spin default 116 min 30 max 220\n"
+                 "option name RFP_Imp type spin default 64 min 0 max 150\n"
+                 "option name FP_Base type spin default 96 min 10 max 240\n"
+                 "option name FP_Imp type spin default 97 min 30 max 220\n"
+                 "option name FP_NoImp type spin default 73 min 20 max 180\n"
+                 "option name Razor_Mult type spin default 239 min 80 max 450\n"
+                 "option name NMP_Div type spin default 202 min 60 max 400\n"
+                 "option name ProbCut_Margin type spin default 203 min 60 max 400\n"
+                 "option name LMR_Base type spin default 73 min 10 max 180\n"
+                 "option name LMR_Div type spin default 226 min 100 max 400\n"
                  "option name Asp_Delta type spin default 20 min 5 max 60\n"
-                 "option name EvalFile type string default models/nnue_v4_h768.bin\n"
+                 "option name EvalFile type string default models/nnue_v6_16hm_h1024_800sb.bin\n"
                  "option name EvalFile2 type string default <empty>\n"
                  "option name UseNNUE type check default true\n"
                  "option name UCI_Chess960 type check default false\n"
