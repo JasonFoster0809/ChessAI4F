@@ -3560,8 +3560,8 @@ struct alignas(64) Search {
                 if (stopped) return 0;
                 if (rScore <= alpha) return rScore;
             }
-            // Reverse futility: static eval is far above beta at shallow depth -> assume fail-high.
-            if (depth <= 5 && pruneEval - g_rfpMult * depth + (improving ? g_rfpImp : 0) >= beta) return pruneEval;
+            // Reverse futility: static eval is far above beta at shallow/medium depth -> assume fail-high.
+            if (depth <= 6 && pruneEval - g_rfpMult * depth + (improving ? g_rfpImp : 0) - (ttPv ? 30 : 0) >= beta) return pruneEval;
             // Null move: give the opponent a free move; if we still beat beta, prune (with Zugzwang verification).
             if (canNull && !hasExcl && ply >= minNmpPly && depth >= 3 && pruneEval >= beta && b.hasNonPawnMaterial(b.stm)) {
                 int R = 3 + depth / 4 + std::min(3, (pruneEval - beta) / g_nmpDiv);
@@ -3644,6 +3644,14 @@ struct alignas(64) Search {
         const bool staged = ttPseudo && ply > 0 && !(hasExcl && sameMove(ttMove, excluded));
 
         U64 enemyPawnAtt = 0;
+        bool pawnAttReady = false;
+        auto getEnemyPawnAtt = [&]() -> U64 {
+            if (!pawnAttReady) {
+                enemyPawnAtt = pawnAttacksBB(b.stm ^ 1, b.pc[b.stm ^ 1][PAWN]);
+                pawnAttReady = true;
+            }
+            return enemyPawnAtt;
+        };
         MoveList ml;
         int sc[256];
         int pickIdx = 0;
@@ -3655,11 +3663,11 @@ struct alignas(64) Search {
             for (;;) {
                 switch (stage) {
                     case ST_ROOT_GEN: {
-                        enemyPawnAtt = pawnAttacksBB(b.stm ^ 1, b.pc[b.stm ^ 1][PAWN]);
+                        const U64 epa = getEnemyPawnAtt();
                         b.genPseudo(ml);
                         const Move* orderTT = ttPseudo ? &ttMove : nullptr;
                         for (int k = 0; k < ml.n; k++)
-                            sc[k] = scoreMove(b, ml.m[k], ply, orderTT, hasCm ? &cmv : nullptr, c1, c2, c4, enemyPawnAtt);
+                            sc[k] = scoreMove(b, ml.m[k], ply, orderTT, hasCm ? &cmv : nullptr, c1, c2, c4, epa);
                         pickIdx = 0;
                         stage = ST_ROOT;
                         break;
@@ -3720,7 +3728,7 @@ struct alignas(64) Search {
                         break;
                     }
                     case ST_GEN_QUIETS: {
-                        enemyPawnAtt = pawnAttacksBB(b.stm ^ 1, b.pc[b.stm ^ 1][PAWN]);
+                        const U64 epa = getEnemyPawnAtt();
                         ml.n = 0;
                         pickIdx = 0;
                         b.genQuiets(ml);
@@ -3729,7 +3737,7 @@ struct alignas(64) Search {
                                 if (sameMove(ml.m[k], ttMove)) { std::swap(ml.m[0], ml.m[k]); pickIdx = 1; break; }
                         }
                         for (int k = pickIdx; k < ml.n; k++)
-                            sc[k] = scoreMove(b, ml.m[k], ply, nullptr, hasCm ? &cmv : nullptr, c1, c2, c4, enemyPawnAtt);
+                            sc[k] = scoreMove(b, ml.m[k], ply, nullptr, hasCm ? &cmv : nullptr, c1, c2, c4, epa);
                         stage = ST_QUIETS;
                         break;
                     }
@@ -3787,15 +3795,19 @@ struct alignas(64) Search {
                 if (c4) hs += c4[mover][m.to] / 2;
             }
 
-            // Shallow-depth pruning (runs BEFORE Board copy-make!).
+            // Shallow/medium-depth pruning using lmrDepth (runs BEFORE Board copy-make!).
             if (!isPv && !check && legal > 1 && best > -(MATE - MAX_PLY)) {
                 if (quiet && !givesCheck && !passedPush) {
-                    if (depth <= 4 && legal >= ((g_feat & 1) ? (improving ? 6 : 3) : 4) + depth * depth) continue;  // late move pruning
-                    if (depth <= 4 && pruneEval + g_fpBase + (improving ? g_fpImp : g_fpNoImp) * depth + hs / 64 <= alpha) continue;   // history & improving-aware futility
-                    if ((g_feat & 128) && depth <= 4 && hs < -1800 * depth) continue;     // history pruning
-                    if (depth <= 3 && !see_ge(b, m, -30 * depth * depth)) continue;  // quiet SEE pruning
-                } else if (!quiet && !givesCheck && !m.promo && depth <= 4 && !see_ge(b, m, -80 * depth)) {
-                    continue;                                                              // capture SEE pruning
+                    const int lmrR = (depth >= 3 && legal > 2) ? ((lmrTable[std::min(depth, 63)][std::min(legal, 63)] + 512) >> 10) : 0;
+                    const int lmrDepth = std::max(1, depth - lmrR);
+                    if (depth <= 5 && legal >= ((g_feat & 1) ? (improving ? 6 : 3) : 4) + depth * depth) continue;  // late move pruning
+                    if (lmrDepth <= 5 && pruneEval + g_fpBase + (improving ? g_fpImp : g_fpNoImp) * lmrDepth + hs / 64 <= alpha) continue;   // lmrDepth & history-aware futility
+                    if ((g_feat & 128) && lmrDepth <= 4 && hs < -1800 * lmrDepth) continue;     // lmrDepth-aware history pruning
+                    if (lmrDepth <= 4 && !see_ge(b, m, -30 * lmrDepth * lmrDepth)) continue;  // lmrDepth-aware quiet SEE pruning
+                } else if (!quiet && !givesCheck && !m.promo && depth <= 5) {
+                    const int victim = (m.flags & F_EP) ? PAWN : b.mb[m.to];
+                    const int ch = (g_feat & 64) ? (int)capHist[mover][m.to][victim] : 0;
+                    if (!see_ge(b, m, -80 * depth - ch / 32)) continue;  // capHist-aware capture SEE pruning
                 }
             }
 
@@ -4187,19 +4199,22 @@ struct alignas(64) Search {
             std::memset(rootNodes, 0, sizeof rootNodes);
             const U64 nodes0 = nodes;
             int alpha = -INF, beta = INF, delta = g_aspDelta, score;
+            int searchDepth = d;
             if (d >= 5) { alpha = std::max(-INF, prevScore - delta); beta = std::min(INF, prevScore + delta); }
             while (true) {
                 rootBest = -INF;
                 rootMoveScores.clear();
-                score = negamax(root, d, alpha, beta, 0);
+                score = negamax(root, searchDepth, alpha, beta, 0);
                 if (stopped) break;
                 if (score <= alpha) {
                     if (std::abs(beta) < 2000) beta = (alpha + beta) / 2;
                     alpha = (delta >= 350) ? -INF : std::max(-INF, score - delta);
+                    searchDepth = d;
                 } else if (score >= beta) {
                     best = pvMove = iterBest;
                     hasPv = true;
                     beta = (delta >= 220 || score >= 1200) ? INF : std::min(INF, score + delta);
+                    if (searchDepth > 1 && d - searchDepth < 3 && std::abs(score) < MATE - MAX_PLY) searchDepth--;
                 } else break;
                 delta += delta / 2 + 12;
             }
