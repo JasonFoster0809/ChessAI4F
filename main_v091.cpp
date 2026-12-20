@@ -835,6 +835,13 @@ bool hasSyzygyDtzFiles(const std::string& path) {
 
 bool configureSyzygy(const std::string& path, std::string& info) {
     std::lock_guard<std::mutex> lock(g_syzygyMutex);
+    if (path == g_syzygyPath) {
+        if (path.empty()) info = "Syzygy disabled";
+        else if (!g_syzygyLargest) info = "Syzygy path loaded, no tablebase files found";
+        else if (!g_syzygyHasDtz) info = "Syzygy WDL loaded, no DTZ files found; root probing disabled";
+        else info = "Syzygy loaded up to " + std::to_string(g_syzygyLargest) + " pieces";
+        return true;
+    }
     if (!tb_init(path.c_str())) {
         g_syzygyPath.clear();
         g_syzygyLargest = 0;
