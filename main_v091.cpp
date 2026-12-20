@@ -1346,11 +1346,11 @@ int evaluateHCE(const Board& b) {
 
 // ---------- NNUE inference ----------
 // BCNN uses the legacy shared 768 -> H -> 1 network with incremental search accumulators.
-// LCNNUE01 uses eight king buckets and eight piece-count output buckets; both perspectives are rebuilt from scratch
-// at each evaluation until incremental updates for that format are implemented.
+// LCNNUE01 supports eight or sixteen king buckets and eight piece-count output buckets; both perspectives are
+// rebuilt from scratch at each evaluation until incremental updates for that format are implemented.
 //   .bin version 1: activation = clamp(acc, 0, QA)                 (CReLU)
 //   .bin version 2: activation = clamp(acc, 0, QA)^2 / QA          (SCReLU, integer division like `//` in the trainer)
-// Both keep activations in [0, QA], so the output layer is a plain int32 dot product (see the bound check in loadNNUE).
+// The output layer accumulates in int64; narrow SIMD modes are enabled only when their intermediate bounds are safe.
 
 std::string g_nnueError;  // reason of the last failed loadNNUE()
 
@@ -1574,7 +1574,14 @@ bool loadBucketedNNUEStream(std::istream& f, std::streamoff fileSize, BucketedNN
             int a = std::abs((int)ow[j]);
             if (a > maxOw) maxOw = a;
         }
-        n.simdOutMode[ob] = (maxOw <= 128 && h <= 1024) ? 1 : 2;
+        // SSE2 is the tighter bound: each int32 lane accumulates two SCReLU products per 8 hidden units.
+        // Keep its int16 product and int32 accumulation safe; wider weights use the AVX2 int64 or scalar path.
+        const int64_t maxInt16Product = (int64_t)maxOw * n.qa;
+        const int64_t maxSseLaneSum = 2LL * (h / 8) * n.qa * n.qa * maxOw;
+        const bool fastOutSafe = h % 8 == 0 &&
+                                 maxInt16Product <= INT16_MAX &&
+                                 maxSseLaneSum <= INT32_MAX;
+        n.simdOutMode[ob] = fastOutSafe ? 1 : 2;
     }
 
     loaded = std::move(n);
@@ -2369,9 +2376,10 @@ inline int bucketedOut(const int16_t* __restrict us, const int16_t* __restrict t
             sum += (int64_t)aThem * aThem * weights[h + i];
         }
     }
-    const int64_t value = sum / n.qa + n.outBias[outputBucket];
     const int effScale = (g_evalScale > 0) ? g_evalScale : n.scale;
-    return (int)(value * effScale / ((int64_t)n.qa * n.qb));
+    const int64_t numerator = (sum + (int64_t)n.outBias[outputBucket] * n.qa) * effScale;
+    const int64_t denominator = (int64_t)n.qa * n.qa * n.qb;
+    return (int)(numerator / denominator);
 }
 
 int bucketedNNUEEval(const Board& b, const BucketedNNUE& n) {
@@ -2410,9 +2418,10 @@ int bucketedNNUEEval(const Board& b, const BucketedNNUE& n) {
         sum += (int64_t)aUs * aUs * weights[i];
         sum += (int64_t)aThem * aThem * weights[h + i];
     }
-    const int64_t value = sum / n.qa + n.outBias[outputBucket];
     const int effScale = (g_evalScale > 0) ? g_evalScale : n.scale;
-    return (int)(value * effScale / ((int64_t)n.qa * n.qb));
+    const int64_t numerator = (sum + (int64_t)n.outBias[outputBucket] * n.qa) * effScale;
+    const int64_t denominator = (int64_t)n.qa * n.qa * n.qb;
+    return (int)(numerator / denominator);
 }
 
 inline int averageNNUE(int first, int second) {
@@ -2933,6 +2942,7 @@ bool loadScarFile(const std::string& path) {
         g_scarInfo = "ScarFile load FAILED: " + path;
         return false;
     }
+    const CastleInfo savedCastle = g_castle;
     std::string line;
     while (std::getline(f, line)) {
         if (line.empty() || line[0] == '#') continue;
@@ -2965,6 +2975,7 @@ bool loadScarFile(const std::string& path) {
             }
         }
     }
+    g_castle = savedCastle;
     g_scarInfo = "ScarFile loaded: " + path + " (" + std::to_string(g_scars.size()) + " scars)";
     return true;
 }
@@ -3608,7 +3619,7 @@ struct alignas(64) Search {
                 if (isQuiet(m)) continue;
                 const int victim = (m.flags & F_EP) ? PAWN : b.mb[m.to];
                 const int mover = b.mb[m.from];
-                if (!m.promo && (SEE_VAL[victim] < SEE_VAL[mover] || (victim != PAWN && SEE_VAL[victim] == SEE_VAL[mover])) && !see_ge(b, m, 0)) continue;
+                if (!m.promo && SEE_VAL[victim] < SEE_VAL[mover] && !see_ge(b, m, 0)) continue;
                 if (!m.promo && best + PIECE_VAL[victim] + 200 <= alpha) continue;  // delta pruning
             }
             if (!b.isLegal(m, ci)) continue;
@@ -4198,7 +4209,7 @@ struct alignas(64) Search {
     }
 
     // Iterative deepening with aspiration windows. Returns best move; (0,0) move if there are no legal moves.
-    Move think(const Board& root, int maxDepth, double softMs, double hardMsIn) {
+    Move think(const Board& root, int maxDepth, double softMs, double hardMsIn, bool incrementalClock = false) {
         rootColor = root.stm;
         rootKeyIdx = std::max(0, (int)keys.size() - 1);
         minNmpPly = 0;
@@ -4509,6 +4520,8 @@ struct alignas(64) Search {
                 soft = softMs * scale;
                 if (hardMs < 20000.0) soft = std::min(soft, hardMs * 0.55);
             }
+            if (incrementalClock && softMs < 1e17)
+                soft = std::min(soft, hardMs * 0.55);
             if (wasPonder && soft < 1e17) {
                 const double realMs = clockElapsedMs();
                 const double ponderMs = std::max(0.0, ms - realMs);
@@ -4853,6 +4866,7 @@ void uciLoop() {
             double soft = 1e18, hard = 1e18;
             double myTime = board.stm == WHITE ? wtime : btime;
             double inc = board.stm == WHITE ? winc : binc;
+            const bool incrementalClock = movetime < 0 && myTime >= 0 && inc > 0;
             if (myTime >= 0) myTime = std::max(1.0, myTime - g_moveOverhead);
             if (movetime >= 0) {
                 soft = hard = std::max(1.0, movetime - 10);
@@ -4889,6 +4903,8 @@ void uciLoop() {
                     soft = std::min(safeTime * 0.28, soft * 1.20);
                     hard = std::min(safeTime * 0.38, std::max(soft, hard * 1.15));
                 }
+                if (safeTime > 30000.0 && inc >= 1000.0)
+                    hard = std::min(hard, safeTime * 0.12);
             }
             searcher.nodeLimit = nodeLim > 0 ? (U64)nodeLim : ~0ULL;
             searchIsInfinite = infinite;
@@ -4897,7 +4913,7 @@ void uciLoop() {
             searcher.wasPonder = isPonder;
             for (auto& h : g_helpers) if (h) h->wasPonder = isPonder;
             Board root = board;
-            worker = std::thread([root, depth, soft, hard, infinite, isPonder, restrictRootMoves, rootMoves]() {
+            worker = std::thread([root, depth, soft, hard, infinite, isPonder, restrictRootMoves, rootMoves, incrementalClock]() {
                 searcher.rootMovesRestricted = restrictRootMoves;
                 searcher.rootMoves = rootMoves;
                 // Lazy SMP: helpers search the same root with their own heuristics and the shared TT.
@@ -4911,9 +4927,9 @@ void uciLoop() {
                     Search* h = g_helpers[i].get();
                     h->isHelper = true; h->verbose = false; h->helperId = i + 1; h->wasPonder = isPonder;
                     h->tt = &searcher.ownTT; h->keys = searcher.keys; h->nodeLimit = ~0ULL;
-                    helperThreads.emplace_back([h, root, depth, hard]() { h->think(root, depth, 1e18, hard); });
+                    helperThreads.emplace_back([h, root, depth, hard, incrementalClock]() { h->think(root, depth, 1e18, hard, incrementalClock); });
                 }
-                Move m = searcher.think(root, depth, soft, hard);
+                Move m = searcher.think(root, depth, soft, hard, incrementalClock);
                 g_helperStop = true;
                 for (auto& t : helperThreads) t.join();
                 if (!restrictRootMoves && !searcher.syzygyRestricted && !searcher.rootVerified && !g_helpers.empty() && searcher.completedDepth > 0 &&
