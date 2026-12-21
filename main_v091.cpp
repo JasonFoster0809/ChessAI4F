@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cctype>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -33,6 +34,7 @@ std::string g_syzygyPath;
 unsigned g_syzygyLargest = 0;
 bool g_syzygyHasDtz = false;
 int g_syzygyProbeLimit = 7;
+std::atomic<uint64_t> g_syzygyCacheGen{0};
 
 enum Color { WHITE, BLACK };
 enum Piece { PAWN, KNIGHT, BISHOP, ROOK, QUEEN, KING, NO_PIECE };
@@ -295,6 +297,7 @@ struct BucketedNNUE {
     uint8_t simdOutMode[NN_OUTPUT_BUCKETS] = {};
     AlignedVec<int16_t> w1, b1, outW;
     std::vector<int32_t> outBias;
+    int64_t outWideBias[NN_OUTPUT_BUCKETS] = {};
 };
 BucketedNNUE g_bucketedNNUE;
 bool g_useBucketedNNUE = false;
@@ -833,26 +836,96 @@ bool hasSyzygyDtzFiles(const std::string& path) {
     return false;
 }
 
+std::string trimSyzygyPathSegment(const std::string& segment) {
+    const size_t first = segment.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return "";
+    const size_t last = segment.find_last_not_of(" \t\r\n");
+    return segment.substr(first, last - first + 1);
+}
+
+std::string normalizeSyzygyPath(const std::string& path) {
+    if (trimSyzygyPathSegment(path) == "<empty>") return "";
+
+    std::vector<std::string> segments;
+    std::string segment;
+    auto addSegment = [&]() {
+        std::string normalized = trimSyzygyPathSegment(segment);
+        segment.clear();
+        if (normalized.empty()) return;
+#ifdef _WIN32
+        for (char& ch : normalized) {
+            if (ch == '/') ch = '\\';
+            ch = (char)std::tolower((unsigned char)ch);
+        }
+        const bool driveRoot = normalized.size() == 3 &&
+            std::isalpha((unsigned char)normalized[0]) &&
+            normalized[1] == ':' && normalized[2] == '\\';
+        while (!driveRoot && !normalized.empty() &&
+               (normalized.back() == '\\' || normalized.back() == '/'))
+            normalized.pop_back();
+#else
+        while (normalized.size() > 1 &&
+               (normalized.back() == '/' || normalized.back() == '\\'))
+            normalized.pop_back();
+#endif
+        if (!normalized.empty()) segments.push_back(std::move(normalized));
+    };
+
+    for (size_t i = 0; i < path.size(); ++i) {
+        const char ch = path[i];
+        bool separator = ch == ';';
+        if (ch == ':') {
+#ifdef _WIN32
+            const bool driveColon = segment.size() == 1 &&
+                std::isalpha((unsigned char)segment[0]) &&
+                i + 1 < path.size() && (path[i + 1] == '\\' || path[i + 1] == '/');
+            separator = separator || !driveColon;
+#else
+            separator = true;
+#endif
+        }
+        if (separator) addSegment();
+        else segment.push_back(ch);
+    }
+    addSegment();
+
+    std::ostringstream normalized;
+#ifdef _WIN32
+    const char pathSeparator = ';';
+#else
+    const char pathSeparator = ':';
+#endif
+    for (size_t i = 0; i < segments.size(); ++i) {
+        if (i) normalized << pathSeparator;
+        normalized << segments[i];
+    }
+    return normalized.str();
+}
+
 bool configureSyzygy(const std::string& path, std::string& info) {
     std::lock_guard<std::mutex> lock(g_syzygyMutex);
-    if (path == g_syzygyPath) {
-        if (path.empty()) info = "Syzygy disabled";
-        else if (!g_syzygyLargest) info = "Syzygy path loaded, no tablebase files found";
-        else if (!g_syzygyHasDtz) info = "Syzygy WDL loaded, no DTZ files found; root probing disabled";
+    const std::string normalizedPath = normalizeSyzygyPath(path);
+    if (normalizedPath.empty() && g_syzygyPath.empty() && !g_syzygyLargest) {
+        info = "Syzygy disabled";
+        return true;
+    }
+    if (!normalizedPath.empty() && normalizedPath == g_syzygyPath && g_syzygyLargest > 0) {
+        if (!g_syzygyHasDtz) info = "Syzygy WDL loaded, no DTZ files found; root probing disabled";
         else info = "Syzygy loaded up to " + std::to_string(g_syzygyLargest) + " pieces";
         return true;
     }
-    if (!tb_init(path.c_str())) {
+    if (!tb_init(normalizedPath.c_str())) {
         g_syzygyPath.clear();
         g_syzygyLargest = 0;
         g_syzygyHasDtz = false;
         info = "Syzygy initialization failed";
         return false;
     }
-    g_syzygyPath = path;
-    g_syzygyLargest = path.empty() ? 0 : TB_LARGEST;
-    g_syzygyHasDtz = g_syzygyLargest && hasSyzygyDtzFiles(path);
-    if (path.empty()) info = "Syzygy disabled";
+    g_syzygyPath = normalizedPath;
+    g_syzygyLargest = normalizedPath.empty() ? 0 : TB_LARGEST;
+    g_syzygyHasDtz = g_syzygyLargest && hasSyzygyDtzFiles(normalizedPath);
+    g_syzygyCacheGen.fetch_add(1, std::memory_order_relaxed);
+    if (normalizedPath.empty()) info = "Syzygy disabled";
     else if (!g_syzygyLargest) info = "Syzygy path loaded, no tablebase files found";
     else if (!g_syzygyHasDtz) info = "Syzygy WDL loaded, no DTZ files found; root probing disabled";
     else info = "Syzygy loaded up to " + std::to_string(g_syzygyLargest) + " pieces";
@@ -918,16 +991,42 @@ inline bool syzygyInRange(const Board& b) {
 // Fathom requires castling == 0 and rule50 == 0: callers decide what a non-zero halfmove clock means for them.
 inline unsigned probeSyzygyWdl(const Board& b) {
     if (b.castling != 0) return TB_RESULT_FAILED;
-    std::lock_guard<std::mutex> lock(g_syzygyMutex);
-    return tb_probe_wdl(
-        b.occ[WHITE], b.occ[BLACK],
-        b.pc[WHITE][KING] | b.pc[BLACK][KING],
-        b.pc[WHITE][QUEEN] | b.pc[BLACK][QUEEN],
-        b.pc[WHITE][ROOK] | b.pc[BLACK][ROOK],
-        b.pc[WHITE][BISHOP] | b.pc[BLACK][BISHOP],
-        b.pc[WHITE][KNIGHT] | b.pc[BLACK][KNIGHT],
-        b.pc[WHITE][PAWN] | b.pc[BLACK][PAWN],
-        0U, 0U, b.ep < 0 ? 0U : (unsigned)b.ep, b.stm == WHITE);
+    struct SyzygyWdlCacheEntry {
+        U64 key = 0;
+        U64 gen = 0;
+        int half = -1;
+        int ep = -2;
+        unsigned wdl = TB_RESULT_FAILED;
+        bool valid = false;
+    };
+    static thread_local SyzygyWdlCacheEntry cache[4096];
+
+    const U64 gen = g_syzygyCacheGen.load(std::memory_order_relaxed);
+    const U64 key = b.key ^
+                    (((U64)(uint32_t)std::max(0, b.half)) << 32) ^
+                    (((U64)(uint32_t)(b.ep + 2)) << 16) ^
+                    ((U64)b.stm << 8);
+    SyzygyWdlCacheEntry& entry = cache[key & 4095U];
+    if (entry.valid && entry.gen == gen && entry.key == key &&
+        entry.half == b.half && entry.ep == b.ep) {
+        return entry.wdl;
+    }
+
+    unsigned wdl;
+    {
+        std::lock_guard<std::mutex> lock(g_syzygyMutex);
+        wdl = tb_probe_wdl(
+            b.occ[WHITE], b.occ[BLACK],
+            b.pc[WHITE][KING] | b.pc[BLACK][KING],
+            b.pc[WHITE][QUEEN] | b.pc[BLACK][QUEEN],
+            b.pc[WHITE][ROOK] | b.pc[BLACK][ROOK],
+            b.pc[WHITE][BISHOP] | b.pc[BLACK][BISHOP],
+            b.pc[WHITE][KNIGHT] | b.pc[BLACK][KNIGHT],
+            b.pc[WHITE][PAWN] | b.pc[BLACK][PAWN],
+            0U, 0U, b.ep < 0 ? 0U : (unsigned)b.ep, b.stm == WHITE);
+    }
+    entry = {key, gen, b.half, b.ep, wdl, true};
+    return wdl;
 }
 
 // ---------- Static exchange evaluation ----------
@@ -1571,24 +1670,28 @@ bool loadBucketedNNUEStream(std::istream& f, std::streamoff fileSize, BucketedNN
         }
     }
     for (int ob = 0; ob < NN_OUTPUT_BUCKETS; ob++) {
-        if (!n.int16Safe) {
-            n.simdOutMode[ob] = 0;
-            continue;
-        }
+        int64_t sumAbs = 0;
+        int64_t sumWeights = 0;
         int maxOw = 0;
         const int16_t* ow = n.outW.data() + (size_t)ob * 2 * h;
         for (int j = 0; j < 2 * h; j++) {
             int a = std::abs((int)ow[j]);
             if (a > maxOw) maxOw = a;
+            sumAbs += a;
+            sumWeights += ow[j];
         }
-        // SSE2 is the tighter bound: each int32 lane accumulates two SCReLU products per 8 hidden units.
-        // Keep its int16 product and int32 accumulation safe; wider weights use the AVX2 int64 or scalar path.
-        const int64_t maxInt16Product = (int64_t)maxOw * n.qa;
-        const int64_t maxSseLaneSum = 2LL * (h / 8) * n.qa * n.qa * maxOw;
-        const bool fastOutSafe = h % 8 == 0 &&
-                                 maxInt16Product <= INT16_MAX &&
-                                 maxSseLaneSum <= INT32_MAX;
-        n.simdOutMode[ob] = fastOutSafe ? 1 : 2;
+        n.outWideBias[ob] = 32768LL * sumWeights;
+        if (n.int16Safe && maxOw <= 128 &&
+            (int64_t)n.qa * n.qa * sumAbs <= INT32_MAX) {
+            n.simdOutMode[ob] = 1;
+        } else if (n.int16Safe && g_hasAVX2 && h % 16 == 0 && maxOw <= INT16_MAX &&
+                   2LL * ((h + 31) / 32) * 32768LL * maxOw <= INT32_MAX) {
+            n.simdOutMode[ob] = 3;
+        } else if (n.int16Safe && h % 8 == 0 && g_hasAVX2) {
+            n.simdOutMode[ob] = 2;
+        } else {
+            n.simdOutMode[ob] = 0;
+        }
     }
 
     loaded = std::move(n);
@@ -1605,15 +1708,18 @@ void activateBucketedNNUE(BucketedNNUE&& loaded, const std::string& label) {
     g_useHKP64 = false;
     g_useNNUE = true;
     g_nnGen++;
-    int nFast = 0, nWide = 0;
+    int nFast = 0, nShift = 0, nWide = 0, nScalar = 0;
     for (int ob = 0; ob < NN_OUTPUT_BUCKETS; ob++) {
         if (g_bucketedNNUE.simdOutMode[ob] == 1) nFast++;
+        else if (g_bucketedNNUE.simdOutMode[ob] == 3) nShift++;
         else if (g_bucketedNNUE.simdOutMode[ob] == 2) nWide++;
+        else nScalar++;
     }
     g_nnueInfo = "NNUE loaded: " + label + " (kb=" + std::to_string(g_bucketedNNUE.kingBuckets) +
                  ", h=" + std::to_string(g_bucketedNNUE.h) +
                  ", int16=" + std::to_string(g_bucketedNNUE.int16Safe ? 1 : 0) +
-                 ", outSIMD=fast" + std::to_string(nFast) + "/wide" + std::to_string(nWide) + ")";
+                 ", outSIMD=fast" + std::to_string(nFast) + "/shift" + std::to_string(nShift) +
+                 "/wide" + std::to_string(nWide) + "/scalar" + std::to_string(nScalar) + ")";
     g_nnueError.clear();
 }
 
@@ -1895,6 +2001,43 @@ inline int64_t bucketedDotAVX2(const int16_t* __restrict us, const int16_t* __re
     }
     return hsum256_i32_to_i64(_mm256_add_epi32(sum0, sum1)) +
            hsum256_i32_to_i64(_mm256_add_epi32(sum2, sum3));
+}
+
+BITCHESS_AVX2_ATTR
+inline int64_t bucketedDotAVX2Shift(const int16_t* __restrict us, const int16_t* __restrict them,
+                                    const int16_t* __restrict wUs, const int16_t* __restrict wThem, int h) {
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i qa = _mm256_set1_epi16(NN_QA);
+    // Offset unsigned squared activations into signed lanes; outWideBias restores the offset.
+    const __m256i signFlip = _mm256_set1_epi16(static_cast<int16_t>(-32768));
+    __m256i sum0 = zero, sum1 = zero, sum2 = zero, sum3 = zero;
+    int i = 0;
+    for (; i + 32 <= h; i += 32) {
+        __m256i u0 = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256((const __m256i*)(us + i)), zero), qa);
+        __m256i u1 = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256((const __m256i*)(us + i + 16)), zero), qa);
+        u0 = _mm256_xor_si256(_mm256_mullo_epi16(u0, u0), signFlip);
+        u1 = _mm256_xor_si256(_mm256_mullo_epi16(u1, u1), signFlip);
+        sum0 = _mm256_add_epi32(sum0, _mm256_madd_epi16(u0, _mm256_loadu_si256((const __m256i*)(wUs + i))));
+        sum1 = _mm256_add_epi32(sum1, _mm256_madd_epi16(u1, _mm256_loadu_si256((const __m256i*)(wUs + i + 16))));
+
+        __m256i t0 = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256((const __m256i*)(them + i)), zero), qa);
+        __m256i t1 = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256((const __m256i*)(them + i + 16)), zero), qa);
+        t0 = _mm256_xor_si256(_mm256_mullo_epi16(t0, t0), signFlip);
+        t1 = _mm256_xor_si256(_mm256_mullo_epi16(t1, t1), signFlip);
+        sum2 = _mm256_add_epi32(sum2, _mm256_madd_epi16(t0, _mm256_loadu_si256((const __m256i*)(wThem + i))));
+        sum3 = _mm256_add_epi32(sum3, _mm256_madd_epi16(t1, _mm256_loadu_si256((const __m256i*)(wThem + i + 16))));
+    }
+    for (; i < h; i += 16) {
+        __m256i u = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256((const __m256i*)(us + i)), zero), qa);
+        u = _mm256_xor_si256(_mm256_mullo_epi16(u, u), signFlip);
+        sum0 = _mm256_add_epi32(sum0, _mm256_madd_epi16(u, _mm256_loadu_si256((const __m256i*)(wUs + i))));
+
+        __m256i t = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256((const __m256i*)(them + i)), zero), qa);
+        t = _mm256_xor_si256(_mm256_mullo_epi16(t, t), signFlip);
+        sum2 = _mm256_add_epi32(sum2, _mm256_madd_epi16(t, _mm256_loadu_si256((const __m256i*)(wThem + i))));
+    }
+    return hsum256_i32_to_i64(sum0) + hsum256_i32_to_i64(sum1) +
+           hsum256_i32_to_i64(sum2) + hsum256_i32_to_i64(sum3);
 }
 
 BITCHESS_AVX2_ATTR
@@ -2371,6 +2514,8 @@ inline int bucketedOut(const int16_t* __restrict us, const int16_t* __restrict t
     if (mode == 1) {
         sum = BITCHESS_HAS_AVX2 ? bucketedDotAVX2(us, them, weights, weights + h, h)
                                 : bucketedDotSSE2(us, them, weights, weights + h, h);
+    } else if (mode == 3 && BITCHESS_HAS_AVX2) {
+        sum = bucketedDotAVX2Shift(us, them, weights, weights + h, h) + n.outWideBias[outputBucket];
     } else if (mode == 2 && BITCHESS_HAS_AVX2) {
         sum = bucketedDotAVX2Wide(us, them, weights, weights + h, h);
     } else
@@ -2925,7 +3070,6 @@ constexpr int FEAT_DEFAULT = 460799;
 constexpr int FEAT_MAX = 1048575;
 constexpr int FEAT_ROOT_VERIFY = 524288;
 int g_feat = FEAT_DEFAULT;
-int g_contempt = 0;
 int g_aggression = 0;  // Mikhail Tal king-attacking personality (0 = neutral, 100 = Tal, up to 200)
 
 // Scar Memory (Anti-Repeat Hash): stores historical (Board::key, Move) positions where the engine
@@ -3043,7 +3187,6 @@ struct alignas(64) Search {
     Move completedMove;
     U64 rootNodes[64][64];           // nodes spent below each root move in the current iteration
     U64 prevRootNodes[64][64] = {};  // subtree effort from previous completed root depth (policy/effort prior)
-    int8_t rootCorridor[64][64] = {}; // opponent narrow-corridor tie-breaker at root (cp)
     int16_t rootScar[64][64][6] = {}; // scar-memory penalty at root [from][to][promo] (negative cp)
     int rootDepth = 0, rootKeyIdx = 0, minNmpPly = 0;
     Move pv[MAX_PLY + 2][MAX_PLY + 2];
@@ -3075,7 +3218,7 @@ struct alignas(64) Search {
         uint32_t gen = 0;
     };
     HKPFinnyEntry finnyHKP[2][64];
-    int lastContemptRootColor = -1;
+    int lastRootColor = -1;
     int rootBest = -INF;
     int lastScore = 0;  // score (side-to-move view) of the last completed iteration
     bool hasPv = false;
@@ -3094,9 +3237,7 @@ struct alignas(64) Search {
         if (hitNs <= 0) return 0.0;
         return std::max(0.0, (double)(nowSteadyNs() - hitNs) * 1e-6);
     }
-    int drawScore(const Board& b) const {
-        return b.stm == rootColor ? g_contempt : -g_contempt;
-    }
+    int drawScore(const Board&) const { return 0; }
     void checkTime() {
         if (isHelper) g_helperNodes.fetch_add(1024, std::memory_order_relaxed);
         if (g_stop.load(std::memory_order_relaxed) || (isHelper && g_helperStop.load(std::memory_order_relaxed)) ||
@@ -3351,17 +3492,6 @@ struct alignas(64) Search {
                             240 * (popcount(b.pc[us][QUEEN]) - popcount(b.pc[them][QUEEN]));
             sc += (mat * g_hkpMatAnchor) / 100;
         }
-        if (g_contempt < 0 && std::abs(sc) < 220) {
-            const int phase = popcount(b.pc[WHITE][KNIGHT] | b.pc[BLACK][KNIGHT] |
-                                       b.pc[WHITE][BISHOP] | b.pc[BLACK][BISHOP]) +
-                              2 * popcount(b.pc[WHITE][ROOK] | b.pc[BLACK][ROOK]) +
-                              4 * popcount(b.pc[WHITE][QUEEN] | b.pc[BLACK][QUEEN]);
-            const int complexity = phase + popcount(b.pc[WHITE][PAWN] | b.pc[BLACK][PAWN]) / 2;
-            const int antiDraw = std::min(20, -g_contempt);
-            const int closeScale = 220 - std::abs(sc);
-            const int rootBonus = ((complexity - 14) * antiDraw * closeScale) / (18 * 220);
-            sc += (b.stm == rootColor) ? rootBonus : -rootBonus;
-        }
         // Conversion Ratchet & Endgame Drawishness Shield ("Khóa tốt cuối"):
         // - Prevents trading the last pawn into dead-drawn pawnless endgames (KR vs KN/KB, KRN/KRB vs KR, KQN/KQB vs KQ)
         //   when ahead, while encouraging sacrificing for the opponent's last pawn when defending from behind!
@@ -3515,8 +3645,6 @@ struct alignas(64) Search {
         }
         if (ply == 0 && rootDepth >= 3)
             s += (int)std::min<U64>(prevRootNodes[m.from][m.to] / 256, 40000);
-        if (ply == 0)
-            s += (int)rootCorridor[m.from][m.to] * 2500;  // tie-break ordering toward narrow opponent corridors without PVS thrashing
         return s;
     }
 
@@ -3746,7 +3874,7 @@ struct alignas(64) Search {
         // blessed losses are draws at half == 0 because the 50-move rule is reached before the zeroing move.
         // On PV nodes, we also return immediately on tablebase draws so the PV never hallucinates a +2.50 NNUE score
         // after trading the last pawn into a dead-drawn 5-piece Syzygy endgame!
-        if (!hasExcl && ply > 0 && (b.half == 0 || depth >= 2) && b.castling == 0 && b.ep < 0 && syzygyInRange(b)) {
+        if (!hasExcl && ply > 0 && (b.half == 0 || depth >= 4) && b.castling == 0 && b.ep < 0 && syzygyInRange(b)) {
             const unsigned wdl = probeSyzygyWdl(b);
             if (wdl != TB_RESULT_FAILED) {
                 const bool isTbDraw = (wdl != TB_WIN && wdl != TB_LOSS);
@@ -3869,7 +3997,7 @@ struct alignas(64) Search {
 
         // Staged move generation (ply > 0): TT move -> good captures/promotions -> quiets -> bad captures.
         // Skips generating and scoring all quiet moves whenever the hash move or a winning capture cuts off!
-        // Root (ply == 0) keeps the full ordered list because pvMove, rootCorridor, and prevRootNodes order all moves.
+        // Root (ply == 0) keeps the full ordered list because pvMove and prevRootNodes order all moves.
         const bool ttPseudo = hasTT && isPseudoLegal(b, ttMove);
         const bool staged = ttPseudo && ply > 0 && !(hasExcl && sameMove(ttMove, excluded));
 
@@ -4127,9 +4255,8 @@ struct alignas(64) Search {
             }
             const bool directRep = (!stopped && rawScore == drawScore(b)) && isRepetition(c);
             int score = rawScore;
-            if (mBias != 0 && std::abs(rawScore) < MATE - MAX_PLY) {
-                const int effBias = (directRep && mBias > 0) ? (int)rootScar[m.from][m.to][m.promo] : mBias;
-                score = rawScore + effBias;
+            if (mBias != 0 && rawScore != 0 && std::abs(rawScore) < MATE - MAX_PLY) {
+                score = rawScore + mBias;
             }
             keys.pop_back();
             if (stopped) return 0;
@@ -4316,8 +4443,8 @@ struct alignas(64) Search {
                         return tbMove;
                     }
                 } else if (wdl != TB_DRAW || root.half >= 80) {
-                    const int tbSc = wdl == TB_WIN ? 20000 : wdl == TB_CURSED_WIN ? 100 :
-                                     wdl == TB_BLESSED_LOSS ? -100 : wdl == TB_LOSS ? -20000 : 0;
+                    const int tbSc = wdl == TB_WIN ? 20000 :
+                                     wdl == TB_LOSS ? -20000 : 0;
                     lastInfoLine = "info depth 1 " + formatScoreAndWdl(tbSc, popcount(root.all)) +
                                    " nodes 1 nps 1000 time 1 pv " + moveStr(tbMove);
                     if (verbose) emit(lastInfoLine);
@@ -4367,11 +4494,7 @@ struct alignas(64) Search {
             return best;  // forced move: don't burn clock
         }
 
-        // Precompute Root Scar Memory & Opponent Narrow-Corridor Tie-Breaker (~0.08 ms once per move):
-        // - Scar Memory penalizes root moves where ChessAI4F historically fell into opening/early-midgame traps.
-        // - Narrow-Corridor measures how many safe replies (within 55 cp of best) the opponent has after our move,
-        //   breaking close ties in favor of forcing the opponent onto a 1-2 move tightrope rather than easy equality!
-        std::memset(rootCorridor, 0, sizeof rootCorridor);
+        // Precompute root scar penalties for previously identified traps.
         std::memset(rootScar, 0, sizeof rootScar);
         if (!isHelper) {
             for (const ScarEntry& se : g_scars) {
@@ -4383,41 +4506,6 @@ struct alignas(64) Search {
             ast[0].bValid[0] = false; ast[0].bValid[1] = false;
             ast[0].b2Valid[0] = false; ast[0].b2Valid[1] = false;
             lastScore = root.inCheck(root.stm) ? 0 : eval(root, 0);
-            if (g_contempt < 0 && legalMoves.n >= 2 && popcount(root.all) >= 7) {
-                for (int i = 0; i < legalMoves.n; i++) {
-                    const Move& rm = legalMoves.m[i];
-                    Board after = root;
-                    after.make(rm);
-                    setChild(0, rm, false);
-                    ast[1].bd = &after;
-                    MoveList oppMoves;
-                    after.genLegal(oppMoves);
-                    if (oppMoves.n < 4) {
-                        if (oppMoves.n == 1) rootCorridor[rm.from][rm.to] = 3;
-                        continue;
-                    }
-                    int oppSc[256];
-                    int oppBest = -INF;
-                    for (int j = 0; j < oppMoves.n; j++) {
-                        const Move& om = oppMoves.m[j];
-                        Board after2 = after;
-                        after2.make(om);
-                        setChild(1, om, false);
-                        ast[2].bd = &after2;
-                        const int s = insufficientMaterial(after2) ? 0 : -eval(after2, 2);
-                        oppSc[j] = s;
-                        if (s > oppBest) oppBest = s;
-                    }
-                    int safeReplies = 0;
-                    for (int j = 0; j < oppMoves.n; j++) {
-                        if (oppSc[j] >= oppBest - 55) safeReplies++;
-                    }
-                    int8_t cb = 0;
-                    if (safeReplies == 1)      cb = 3;
-                    else if (safeReplies == 2) cb = 2;
-                    rootCorridor[rm.from][rm.to] = cb;
-                }
-            }
             ast[0].valid = false;
             ast[0].bValid[0] = false; ast[0].bValid[1] = false;
             ast[0].b2Valid[0] = false; ast[0].b2Valid[1] = false;
@@ -4517,7 +4605,8 @@ struct alignas(64) Search {
                 const bool queensOnBoard = (root.pc[WHITE][QUEEN] | root.pc[BLACK][QUEEN]) != 0;
                 if (!queensOnBoard && stability >= 4 && frac > 0.88 && scoreSwing <= 8) scale *= 0.88;
                 // Don't burn clock when already clearly winning (+4.00+) with a stable move.
-                if (lastScore >= 400 && stability >= 2 && frac > 0.75 && scoreDrop <= 15) scale *= 0.75;
+                if (!queensOnBoard && lastScore >= 400 &&
+                    stability >= 3 && frac > 0.80 && scoreDrop <= 0) scale *= 0.75;
                 // Commitment / Cliff Guard: if the engine just switched to an irreversible pawn move or sacrifice
                 // on this iteration (stability == 0), invest extra soft time to verify 1 deeper ply against refutations.
                 if (stability == 0 && d >= 7 &&
@@ -4525,7 +4614,8 @@ struct alignas(64) Search {
                     scale *= 1.20;
                 }
                 soft = softMs * scale;
-                if (hardMs < 20000.0) soft = std::min(soft, hardMs * 0.55);
+                if (hardMs < 20000.0 && !incrementalClock)
+                    soft = std::min(soft, hardMs * 0.55);
             }
             if (incrementalClock && softMs < 1e17)
                 soft = std::min(soft, hardMs * 0.55);
@@ -4737,18 +4827,15 @@ void uciLoop() {
                 g_syzygyProbeLimit = std::max(0, std::min(7, std::stoi(value)));
             else if (name == "Contempt" && !value.empty()) {
                 const int contempt = std::max(-100, std::min(100, std::stoi(value)));
-                if (g_contempt != contempt) {
-                    g_contempt = contempt;
-                    searcher.ownTT.clear();
-                    searcher.lastContemptRootColor = -1;
-                }
+                if (contempt != 0)
+                    emit("info string Contempt ignored; draw scores are neutral");
             }
             else if (name == "Aggression" && !value.empty()) {
                 const int aggr = std::max(0, std::min(200, std::stoi(value)));
                 if (g_aggression != aggr) {
                     g_aggression = aggr;
                     searcher.ownTT.clear();
-                    searcher.lastContemptRootColor = -1;
+                    searcher.lastRootColor = -1;
                 }
             }
             else if (name == "EvalScale" && !value.empty()) {
@@ -4782,7 +4869,7 @@ void uciLoop() {
                 loadScarFile(value);
                 emit("info string " + g_scarInfo);
             }
-            else if (name == "Clear Hash") { searcher.ownTT.clear(); searcher.clearHeuristics(); searcher.lastContemptRootColor = -1; }
+            else if (name == "Clear Hash") { searcher.ownTT.clear(); searcher.clearHeuristics(); searcher.lastRootColor = -1; }
             else if (name == "EvalFile" && !value.empty()) {
                 if (!loadNNUE(value)) g_nnueInfo = "NNUE load FAILED: " + value + " (" + g_nnueError + ")";
                 searcher.ownTT.clear();
@@ -4805,7 +4892,7 @@ void uciLoop() {
         } else if (cmd == "ucinewgame") {
             stopSearch();
             searcher.ownTT.clear();
-            searcher.lastContemptRootColor = -1;
+            searcher.lastRootColor = -1;
             searcher.clearHeuristics();
             for (auto& h : g_helpers) h->clearHeuristics();
             board.setFen(START_FEN);
@@ -4910,8 +4997,9 @@ void uciLoop() {
                     soft = std::min(safeTime * 0.28, soft * 1.20);
                     hard = std::min(safeTime * 0.38, std::max(soft, hard * 1.15));
                 }
-                if (safeTime > 30000.0 && inc >= 1000.0)
-                    hard = std::min(hard, safeTime * 0.12);
+                if (myTime >= 30000.0 && inc >= 1000.0)
+                    hard = std::min(hard, std::min(safeTime * 0.45,
+                        std::max(inc * 1.8, safeTime * 0.12)));
             }
             searcher.nodeLimit = nodeLim > 0 ? (U64)nodeLim : ~0ULL;
             searchIsInfinite = infinite;
@@ -4924,9 +5012,9 @@ void uciLoop() {
                 searcher.rootMovesRestricted = restrictRootMoves;
                 searcher.rootMoves = rootMoves;
                 // Lazy SMP: helpers search the same root with their own heuristics and the shared TT.
-                if ((g_contempt || g_aggression) && searcher.lastContemptRootColor != -1 && searcher.lastContemptRootColor != root.stm)
+                if (g_aggression && searcher.lastRootColor != -1 && searcher.lastRootColor != root.stm)
                     searcher.ownTT.clear();
-                searcher.lastContemptRootColor = root.stm;
+                searcher.lastRootColor = root.stm;
                 g_helperStop = false;
                 g_helperNodes = 0;
                 std::vector<std::thread> helperThreads;
