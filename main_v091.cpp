@@ -62,9 +62,18 @@ U64 fileMask[8], adjFileMask[8], passedMask[2][64], shieldMask[2][64];
 U64 lineBB[64][64], betweenBB[64][64];
 bool g_chess960 = false;
 int lmrTable[64][64];
-int g_rfpMult = 116, g_rfpImp = 64, g_fpBase = 96, g_fpImp = 97, g_fpNoImp = 73;
-int g_razorMult = 239, g_nmpDiv = 202, g_probCutMargin = 203;
-int g_lmrBase = 73, g_lmrDiv = 226, g_aspDelta = 20;
+int g_rfpMult = 188, g_rfpImp = 128, g_fpBase = 34, g_fpImp = 207, g_fpNoImp = 73;
+int g_razorMult = 331, g_nmpDiv = 206, g_probCutMargin = 116;
+int g_lmrBase = 158, g_lmrDiv = 204, g_aspDelta = 15;
+// Extended 24 tunable search parameters (35-param SPSA Avg-25)
+int g_razorBase = 141, g_rfpTtPv = 35, g_nmpBase = 3, g_qsDelta = 433;
+int g_lmpBaseImp = 10, g_lmpBaseNoImp = 5, g_fpHistDiv = 63, g_histPruneMult = 3060;
+int g_quietSeeMult = 68, g_capSeeMult = 141, g_capSeeHistDiv = 44;
+int g_seMargin = 214, g_seDblMargin = 52;
+int g_lmrHistDiv = 6, g_lmrCutNode = 744, g_lmrTtPv = 457;
+int g_lmrNoImp = 452, g_lmrKiller = 729, g_lmrTtCap = 327;
+int g_histMult = 34, g_histMax = 1181, g_corrClamp = 291, g_corrDiv = 62;
+int g_capHistOrdDiv = 14;
 void initLmrTable() {
     const double base = g_lmrBase / 100.0;
     const double div = std::max(0.5, g_lmrDiv / 100.0);
@@ -3626,7 +3635,7 @@ struct alignas(64) Search {
             int victim = (m.flags & F_EP) ? PAWN : b.mb[m.to];
             int mover = b.mb[m.from];
             int mvv = ord[victim] * 100 - ord[mover];
-            if (g_feat & 64) mvv += capHist[b.stm][mover][m.to][victim] / 32;
+            if (g_feat & 64) mvv += capHist[b.stm][mover][m.to][victim] / g_capHistOrdDiv;
             // Defer see_ge() until pick-time; 1,000,000 band cleanly separates captures from all quiets.
             return 1000000 + mvv + (m.promo ? 50000 : 0);
         }
@@ -3660,7 +3669,7 @@ struct alignas(64) Search {
             raw += (int)prevCorr[b.stm][mvPiece[ply - 1]][mvTo[ply - 1]];
         if (ply >= 2 && mvPiece[ply - 2] != NO_PIECE)
             raw += (int)prev2Corr[b.stm][mvPiece[ply - 2]][mvTo[ply - 2]];
-        return std::max(-160, std::min(160, raw / 28));
+        return std::max(-g_corrClamp, std::min(g_corrClamp, raw / g_corrDiv));
     }
 
     static void pickBest(MoveList& ml, int* sc, int i) {
@@ -3755,7 +3764,7 @@ struct alignas(64) Search {
                 const int victim = (m.flags & F_EP) ? PAWN : b.mb[m.to];
                 const int mover = b.mb[m.from];
                 if (!m.promo && SEE_VAL[victim] < SEE_VAL[mover] && !see_ge(b, m, 0)) continue;
-                if (!m.promo && best + PIECE_VAL[victim] + 200 <= alpha) continue;  // delta pruning
+                if (!m.promo && best + PIECE_VAL[victim] + g_qsDelta <= alpha) continue;  // delta pruning
             }
             if (!b.isLegal(m, ci)) continue;
             legal++;
@@ -3909,7 +3918,7 @@ struct alignas(64) Search {
         if (!check && !isPv && noMate) {
             // Razoring: static eval is far below alpha at shallow depth -> verify with qsearch (including quiet checks
             // at depth == 1 when the enemy king has <= 3 flight squares so sacrificial mates like 1.Qb8+! Nxb8 2.Rd8# are seen!).
-            if (!hasExcl && depth <= 3 && staticEval + 150 + g_razorMult * depth <= alpha) {
+            if (!hasExcl && depth <= 3 && staticEval + g_razorBase + g_razorMult * depth <= alpha) {
                 const int oppKsq = lsb(b.pc[b.stm ^ 1][KING]);
                 const bool kingBoxed = (depth == 1) && popcount(kingAtt[oppKsq] & ~b.occ[b.stm ^ 1]) <= 3;
                 const int rScore = qsearch(b, alpha, alpha + 1, ply, kingBoxed, true);
@@ -3917,10 +3926,10 @@ struct alignas(64) Search {
                 if (rScore <= alpha) return rScore;
             }
             // Reverse futility: static eval is far above beta at shallow/medium depth -> assume fail-high.
-            if (depth <= 6 && pruneEval - g_rfpMult * depth + (improving ? g_rfpImp : 0) - (ttPv ? 30 : 0) >= beta) return pruneEval;
+            if (depth <= 6 && pruneEval - g_rfpMult * depth + (improving ? g_rfpImp : 0) - (ttPv ? g_rfpTtPv : 0) >= beta) return pruneEval;
             // Null move: give the opponent a free move; if we still beat beta, prune (with Zugzwang verification).
             if (canNull && !hasExcl && ply >= minNmpPly && depth >= 3 && pruneEval >= beta && b.hasNonPawnMaterial(b.stm)) {
-                int R = 3 + depth / 4 + std::min(3, (pruneEval - beta) / g_nmpDiv);
+                int R = g_nmpBase + depth / 4 + std::min(3, (pruneEval - beta) / g_nmpDiv);
                 Board c = b;
                 c.makeNull();
                 tt->prefetch(c.key);
@@ -4167,25 +4176,25 @@ struct alignas(64) Search {
                 if (quiet && !givesCheck && !passedPush) {
                     const int lmrR = (depth >= 3 && legal > 2) ? ((lmrTable[std::min(depth, 63)][std::min(legal, 63)] + 512) >> 10) : 0;
                     const int lmrDepth = std::max(1, depth - lmrR);
-                    if (depth <= 5 && legal >= ((g_feat & 1) ? (improving ? 6 : 3) : 4) + depth * depth) continue;  // late move pruning
-                    if (lmrDepth <= 5 && pruneEval + g_fpBase + (improving ? g_fpImp : g_fpNoImp) * lmrDepth + hs / 64 <= alpha) continue;   // lmrDepth & history-aware futility
-                    if ((g_feat & 128) && lmrDepth <= 4 && hs < -1800 * lmrDepth) continue;     // lmrDepth-aware history pruning
-                    if (lmrDepth <= 4 && !see_ge(b, m, -30 * lmrDepth * lmrDepth)) continue;  // lmrDepth-aware quiet SEE pruning
+                    if (depth <= 5 && legal >= ((g_feat & 1) ? (improving ? g_lmpBaseImp : g_lmpBaseNoImp) : 4) + depth * depth) continue;  // late move pruning
+                    if (lmrDepth <= 5 && pruneEval + g_fpBase + (improving ? g_fpImp : g_fpNoImp) * lmrDepth + hs / g_fpHistDiv <= alpha) continue;   // lmrDepth & history-aware futility
+                    if ((g_feat & 128) && lmrDepth <= 4 && hs < -g_histPruneMult * lmrDepth) continue;     // lmrDepth-aware history pruning
+                    if (lmrDepth <= 4 && !see_ge(b, m, -g_quietSeeMult * lmrDepth * lmrDepth)) continue;  // lmrDepth-aware quiet SEE pruning
                 } else if (!quiet && !givesCheck && !m.promo && depth <= 5) {
                     const int victim = (m.flags & F_EP) ? PAWN : b.mb[m.to];
                     const int ch = (g_feat & 64) ? (int)capHist[b.stm][mover][m.to][victim] : 0;
-                    if (!see_ge(b, m, -80 * depth - ch / 32)) continue;  // capHist-aware capture SEE pruning
+                    if (!see_ge(b, m, -g_capSeeMult * depth - ch / g_capSeeHistDiv)) continue;  // capHist-aware capture SEE pruning
                 }
             }
 
             // Singular extension: if every other move is clearly worse than the hash move, search it deeper.
             int ext = 0;
             if (singularOK && sameMove(m, ttMove)) {
-                const int sBeta = ttScore - 2 * depth;
+                const int sBeta = ttScore - (g_seMargin * depth) / 100;
                 const int s = negamax(b, (depth - 1) / 2, sBeta - 1, sBeta, ply, false, prev, cutNode, m, (int8_t)check);
                 if (stopped) return 0;
                 if (s < sBeta) {
-                    ext = (!isPv && s < sBeta - 25 && dblExt[ply] < 6) ? 2 : 1;
+                    ext = (!isPv && s < sBeta - g_seDblMargin && dblExt[ply] < 6) ? 2 : 1;
                     if (ext == 2) dblExt[ply]++;
                 } else if (sBeta >= beta) return sBeta;  // multi-cut: even without the hash move we beat beta
                 else if (ttScore >= beta) ext = -1;
@@ -4219,11 +4228,11 @@ struct alignas(64) Search {
                 if (depth >= 3 && legal > (isPv ? 3 : 2) && !check && !givesCheck) {
                     if (quiet) {
                         int r1024 = lmrTable[std::min(depth, 63)][std::min(legal, 63)];
-                        if (ttPv) r1024 -= 1024;
-                        if ((g_feat & 1) && !improving) r1024 += 1024;
-                        if (g_feat & 2) r1024 -= std::max(-2048, std::min(2048, hs / 4));
-                        if ((g_feat & 512) && cutNode) r1024 += 1024;
-                        if (sameMove(m, killers[ply][0]) || sameMove(m, killers[ply][1]) || (hasCm && sameMove(m, cmv))) r1024 -= 1024;
+                        if (ttPv) r1024 -= g_lmrTtPv;
+                        if ((g_feat & 1) && !improving) r1024 += g_lmrNoImp;
+                        if (g_feat & 2) r1024 -= std::max(-2048, std::min(2048, hs / g_lmrHistDiv));
+                        if ((g_feat & 512) && cutNode) r1024 += g_lmrCutNode;
+                        if (sameMove(m, killers[ply][0]) || sameMove(m, killers[ply][1]) || (hasCm && sameMove(m, cmv))) r1024 -= g_lmrKiller;
                         if (passedPush) r1024 -= 1024;
                         if (mover != PAWN && mover != KING && (enemyPawnAtt & bit(m.from)) && !(enemyPawnAtt & bit(m.to))) r1024 -= 1024;
                         // Asymmetric passed-pawn contest guard: catch Rook/Queen/blockader replies to rank 6/7 passed-pawn pushes (e.g. 60...Ra5 vs 60.a6).
@@ -4238,7 +4247,7 @@ struct alignas(64) Search {
                                 }
                             }
                         }
-                        if (hasTT && (ttMove.flags & (F_CAPTURE | F_EP))) r1024 += 1024;
+                        if (hasTT && (ttMove.flags & (F_CAPTURE | F_EP))) r1024 += g_lmrTtCap;
                         r = std::max(0, std::min((r1024 + 512) >> 10, newDepth - 1));
                     } else if (!isPv && !m.promo && depth >= 4 && legal > 4) {
                         const int victim = (m.flags & F_EP) ? PAWN : b.mb[m.to];
@@ -4276,7 +4285,7 @@ struct alignas(64) Search {
                     pvLen[ply] = std::max(ply + 1, pvLen[ply + 1]);
                 }
                 if (alpha >= beta) {
-                    const int bonus = std::min(depth * depth * 28, 1500);
+                    const int bonus = std::min(depth * depth * g_histMult, g_histMax);
                     if (quiet) {
                         if (!sameMove(killers[ply][0], m)) { killers[ply][1] = killers[ply][0]; killers[ply][0] = m; }
                         if ((g_feat & 4) && prev) counter[b.stm][prev->from][prev->to] = m;
@@ -4788,17 +4797,41 @@ void uciLoop() {
                  "option name ScarFile type string default <empty>\n"
                  "option name HKPMatAnchor type spin default 100 min 0 max 200\n"
                  "option name EvalScale type spin default 187 min 0 max 800\n"
-                 "option name RFP_Mult type spin default 116 min 30 max 220\n"
-                 "option name RFP_Imp type spin default 64 min 0 max 150\n"
-                 "option name FP_Base type spin default 96 min 10 max 240\n"
-                 "option name FP_Imp type spin default 97 min 30 max 220\n"
+                 "option name RFP_Mult type spin default 188 min 30 max 220\n"
+                 "option name RFP_Imp type spin default 128 min 0 max 150\n"
+                 "option name FP_Base type spin default 34 min 10 max 240\n"
+                 "option name FP_Imp type spin default 207 min 30 max 220\n"
                  "option name FP_NoImp type spin default 73 min 20 max 180\n"
-                 "option name Razor_Mult type spin default 239 min 80 max 450\n"
-                 "option name NMP_Div type spin default 202 min 60 max 400\n"
-                 "option name ProbCut_Margin type spin default 203 min 60 max 400\n"
-                 "option name LMR_Base type spin default 73 min 10 max 180\n"
-                 "option name LMR_Div type spin default 226 min 100 max 400\n"
-                 "option name Asp_Delta type spin default 20 min 5 max 60\n"
+                 "option name Razor_Mult type spin default 331 min 80 max 450\n"
+                 "option name NMP_Div type spin default 206 min 60 max 400\n"
+                 "option name ProbCut_Margin type spin default 116 min 60 max 400\n"
+                 "option name LMR_Base type spin default 158 min 10 max 180\n"
+                 "option name LMR_Div type spin default 204 min 100 max 400\n"
+                 "option name Asp_Delta type spin default 15 min 5 max 60\n"
+                 "option name Razor_Base type spin default 141 min 50 max 300\n"
+                 "option name RFP_TtPv type spin default 35 min 0 max 100\n"
+                 "option name NMP_Base type spin default 3 min 2 max 5\n"
+                 "option name QS_Delta type spin default 433 min 80 max 450\n"
+                 "option name LMP_BaseImp type spin default 10 min 2 max 12\n"
+                 "option name LMP_BaseNoImp type spin default 5 min 1 max 8\n"
+                 "option name FP_HistDiv type spin default 63 min 16 max 256\n"
+                 "option name HistPrune_Mult type spin default 3060 min 600 max 3600\n"
+                 "option name QuietSEE_Mult type spin default 68 min 10 max 80\n"
+                 "option name CapSEE_Mult type spin default 141 min 20 max 160\n"
+                 "option name CapSEE_HistDiv type spin default 44 min 8 max 128\n"
+                 "option name SE_Margin type spin default 214 min 100 max 350\n"
+                 "option name SE_DblMargin type spin default 52 min 5 max 80\n"
+                 "option name LMR_HistDiv type spin default 6 min 2 max 12\n"
+                 "option name LMR_CutNode type spin default 744 min 256 max 2048\n"
+                 "option name LMR_TtPv type spin default 457 min 256 max 2048\n"
+                 "option name LMR_NoImp type spin default 452 min 256 max 2048\n"
+                 "option name LMR_Killer type spin default 729 min 256 max 2048\n"
+                 "option name LMR_TtCap type spin default 327 min 256 max 2048\n"
+                 "option name Hist_Mult type spin default 34 min 10 max 60\n"
+                 "option name Hist_Max type spin default 1181 min 600 max 3000\n"
+                 "option name Corr_Clamp type spin default 291 min 60 max 320\n"
+                 "option name Corr_Div type spin default 62 min 12 max 64\n"
+                 "option name CapHist_OrdDiv type spin default 14 min 8 max 128\n"
                  "option name EvalFile type string default models/nnue_v6_16hm_h1024_800sb.bin\n"
                  "option name EvalFile2 type string default <empty>\n"
                  "option name UseNNUE type check default true\n"
@@ -4856,6 +4889,30 @@ void uciLoop() {
             else if (name == "LMR_Base" && !value.empty()) { g_lmrBase = std::max(10, std::min(180, std::stoi(value))); initLmrTable(); }
             else if (name == "LMR_Div" && !value.empty()) { g_lmrDiv = std::max(100, std::min(400, std::stoi(value))); initLmrTable(); }
             else if (name == "Asp_Delta" && !value.empty()) g_aspDelta = std::max(5, std::min(60, std::stoi(value)));
+            else if (name == "Razor_Base" && !value.empty()) g_razorBase = std::max(50, std::min(300, std::stoi(value)));
+            else if (name == "RFP_TtPv" && !value.empty()) g_rfpTtPv = std::max(0, std::min(100, std::stoi(value)));
+            else if (name == "NMP_Base" && !value.empty()) g_nmpBase = std::max(2, std::min(5, std::stoi(value)));
+            else if (name == "QS_Delta" && !value.empty()) g_qsDelta = std::max(80, std::min(450, std::stoi(value)));
+            else if (name == "LMP_BaseImp" && !value.empty()) g_lmpBaseImp = std::max(2, std::min(12, std::stoi(value)));
+            else if (name == "LMP_BaseNoImp" && !value.empty()) g_lmpBaseNoImp = std::max(1, std::min(8, std::stoi(value)));
+            else if (name == "FP_HistDiv" && !value.empty()) g_fpHistDiv = std::max(16, std::min(256, std::stoi(value)));
+            else if (name == "HistPrune_Mult" && !value.empty()) g_histPruneMult = std::max(600, std::min(3600, std::stoi(value)));
+            else if (name == "QuietSEE_Mult" && !value.empty()) g_quietSeeMult = std::max(10, std::min(80, std::stoi(value)));
+            else if (name == "CapSEE_Mult" && !value.empty()) g_capSeeMult = std::max(20, std::min(160, std::stoi(value)));
+            else if (name == "CapSEE_HistDiv" && !value.empty()) g_capSeeHistDiv = std::max(8, std::min(128, std::stoi(value)));
+            else if (name == "SE_Margin" && !value.empty()) g_seMargin = std::max(100, std::min(350, std::stoi(value)));
+            else if (name == "SE_DblMargin" && !value.empty()) g_seDblMargin = std::max(5, std::min(80, std::stoi(value)));
+            else if (name == "LMR_HistDiv" && !value.empty()) g_lmrHistDiv = std::max(2, std::min(12, std::stoi(value)));
+            else if (name == "LMR_CutNode" && !value.empty()) g_lmrCutNode = std::max(256, std::min(2048, std::stoi(value)));
+            else if (name == "LMR_TtPv" && !value.empty()) g_lmrTtPv = std::max(256, std::min(2048, std::stoi(value)));
+            else if (name == "LMR_NoImp" && !value.empty()) g_lmrNoImp = std::max(256, std::min(2048, std::stoi(value)));
+            else if (name == "LMR_Killer" && !value.empty()) g_lmrKiller = std::max(256, std::min(2048, std::stoi(value)));
+            else if (name == "LMR_TtCap" && !value.empty()) g_lmrTtCap = std::max(256, std::min(2048, std::stoi(value)));
+            else if (name == "Hist_Mult" && !value.empty()) g_histMult = std::max(10, std::min(60, std::stoi(value)));
+            else if (name == "Hist_Max" && !value.empty()) g_histMax = std::max(600, std::min(3000, std::stoi(value)));
+            else if (name == "Corr_Clamp" && !value.empty()) g_corrClamp = std::max(60, std::min(320, std::stoi(value)));
+            else if (name == "Corr_Div" && !value.empty()) g_corrDiv = std::max(12, std::min(64, std::stoi(value)));
+            else if (name == "CapHist_OrdDiv" && !value.empty()) g_capHistOrdDiv = std::max(8, std::min(128, std::stoi(value)));
             else if (name == "HKPMatAnchor" && !value.empty()) {
                 g_hkpMatAnchor = std::max(0, std::min(200, std::stoi(value)));
                 searcher.ownTT.clear();
