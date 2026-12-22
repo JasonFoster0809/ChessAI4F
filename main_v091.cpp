@@ -4235,6 +4235,7 @@ struct alignas(64) Search {
                         if (sameMove(m, killers[ply][0]) || sameMove(m, killers[ply][1]) || (hasCm && sameMove(m, cmv))) r1024 -= g_lmrKiller;
                         if (passedPush) r1024 -= 1024;
                         if (mover != PAWN && mover != KING && (enemyPawnAtt & bit(m.from)) && !(enemyPawnAtt & bit(m.to))) r1024 -= 1024;
+                        if (mover != PAWN && mover != KING && (kingAtt[lsb(b.pc[b.stm ^ 1][KING])] & bit(m.to)) && !(enemyPawnAtt & bit(m.to))) r1024 -= 512;
                         // Asymmetric passed-pawn contest guard: catch Rook/Queen/blockader replies to rank 6/7 passed-pawn pushes (e.g. 60...Ra5 vs 60.a6).
                         if (mover != PAWN && mover != KING && prev && b.mb[prev->to] == PAWN) {
                             const int opp = b.stm ^ 1;
