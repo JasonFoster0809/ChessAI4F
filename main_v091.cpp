@@ -3915,6 +3915,8 @@ struct alignas(64) Search {
             (ply >= 2 && evalStack[ply - 2] != -INF ? staticEval > evalStack[ply - 2]
            : ply >= 4 && evalStack[ply - 4] != -INF ? staticEval > evalStack[ply - 4]
                                                     : false);
+        const bool deepQueenCap = prev && (prev->flags & F_CAPTURE) && b.mb[prev->to] == QUEEN &&
+            ((b.stm == WHITE) ? (prev->to >> 3) <= 2 : (prev->to >> 3) >= 5);
         if (!check && !isPv && noMate) {
             // Razoring: static eval is far below alpha at shallow depth -> verify with qsearch (including quiet checks
             // at depth == 1 when the enemy king has <= 3 flight squares so sacrificial mates like 1.Qb8+! Nxb8 2.Rd8# are seen!).
@@ -3928,7 +3930,7 @@ struct alignas(64) Search {
             // Reverse futility: static eval is far above beta at shallow/medium depth -> assume fail-high.
             if (depth <= 6 && pruneEval - g_rfpMult * depth + (improving ? g_rfpImp : 0) - (ttPv ? g_rfpTtPv : 0) >= beta) return pruneEval;
             // Null move: give the opponent a free move; if we still beat beta, prune (with Zugzwang verification).
-            if (canNull && !hasExcl && ply >= minNmpPly && depth >= 3 && pruneEval >= beta && b.hasNonPawnMaterial(b.stm)) {
+            if (canNull && !hasExcl && !deepQueenCap && ply >= minNmpPly && depth >= 3 && pruneEval >= beta && b.hasNonPawnMaterial(b.stm)) {
                 int R = g_nmpBase + depth / 4 + std::min(3, (pruneEval - beta) / g_nmpDiv);
                 Board c = b;
                 c.makeNull();
@@ -4236,6 +4238,7 @@ struct alignas(64) Search {
                         if (passedPush) r1024 -= 1024;
                         if (mover != PAWN && mover != KING && (enemyPawnAtt & bit(m.from)) && !(enemyPawnAtt & bit(m.to))) r1024 -= 1024;
                         if (mover != PAWN && mover != KING && (kingAtt[lsb(b.pc[b.stm ^ 1][KING])] & bit(m.to)) && !(enemyPawnAtt & bit(m.to))) r1024 -= 512;
+                        if (deepQueenCap) r1024 -= 512;
                         // Asymmetric passed-pawn contest guard: catch Rook/Queen/blockader replies to rank 6/7 passed-pawn pushes (e.g. 60...Ra5 vs 60.a6).
                         if (mover != PAWN && mover != KING && prev && b.mb[prev->to] == PAWN) {
                             const int opp = b.stm ^ 1;
