@@ -62,18 +62,18 @@ U64 fileMask[8], adjFileMask[8], passedMask[2][64], shieldMask[2][64];
 U64 lineBB[64][64], betweenBB[64][64];
 bool g_chess960 = false;
 int lmrTable[64][64];
-int g_rfpMult = 188, g_rfpImp = 128, g_fpBase = 34, g_fpImp = 207, g_fpNoImp = 73;
-int g_razorMult = 331, g_nmpDiv = 206, g_probCutMargin = 116;
-int g_lmrBase = 158, g_lmrDiv = 204, g_aspDelta = 15;
-// Extended 24 tunable search parameters (35-param SPSA Avg-25)
-int g_razorBase = 141, g_rfpTtPv = 35, g_nmpBase = 3, g_qsDelta = 433;
-int g_lmpBaseImp = 10, g_lmpBaseNoImp = 5, g_fpHistDiv = 63, g_histPruneMult = 3060;
-int g_quietSeeMult = 68, g_capSeeMult = 141, g_capSeeHistDiv = 44;
-int g_seMargin = 214, g_seDblMargin = 52;
-int g_lmrHistDiv = 6, g_lmrCutNode = 744, g_lmrTtPv = 457;
-int g_lmrNoImp = 452, g_lmrKiller = 729, g_lmrTtCap = 327;
-int g_histMult = 34, g_histMax = 1181, g_corrClamp = 291, g_corrDiv = 62;
-int g_capHistOrdDiv = 14;
+int g_rfpMult = 181, g_rfpImp = 146, g_fpBase = 60, g_fpImp = 174, g_fpNoImp = 101;
+int g_razorMult = 270, g_nmpDiv = 309, g_probCutMargin = 159;
+int g_lmrBase = 173, g_lmrDiv = 247, g_aspDelta = 6;
+// Extended 24 tunable search parameters (35-param SPSA iter 1068 Avg-25)
+int g_razorBase = 121, g_rfpTtPv = 47, g_nmpBase = 3, g_qsDelta = 379;
+int g_lmpBaseImp = 10, g_lmpBaseNoImp = 5, g_fpHistDiv = 25, g_histPruneMult = 2622;
+int g_quietSeeMult = 54, g_capSeeMult = 159, g_capSeeHistDiv = 56;
+int g_seMargin = 141, g_seDblMargin = 50;
+int g_lmrHistDiv = 5, g_lmrCutNode = 628, g_lmrTtPv = 396;
+int g_lmrNoImp = 489, g_lmrKiller = 269, g_lmrTtCap = 838;
+int g_histMult = 34, g_histMax = 1276, g_corrClamp = 202, g_corrDiv = 56;
+int g_capHistOrdDiv = 56;
 void initLmrTable() {
     const double base = g_lmrBase / 100.0;
     const double div = std::max(0.5, g_lmrDiv / 100.0);
@@ -301,10 +301,11 @@ constexpr int NN_MAX_BUCKETS = 16;
 constexpr int NN_OUTPUT_BUCKETS = 8;
 struct BucketedNNUE {
     int kingBuckets = 8;
+    int threatInputs = 0;
     int h = 0, qa = NN_QA, qb = 64, scale = 400;
     bool int16Safe = false;
     uint8_t simdOutMode[NN_OUTPUT_BUCKETS] = {};
-    AlignedVec<int16_t> w1, b1, outW;
+    AlignedVec<int16_t> w1, wThreat, b1, outW;
     std::vector<int32_t> outBias;
     int64_t outWideBias[NN_OUTPUT_BUCKETS] = {};
 };
@@ -1625,29 +1626,39 @@ bool loadHKP64NNUE(const std::string& path) {
 
 bool loadBucketedNNUEStream(std::istream& f, std::streamoff fileSize, BucketedNNUE& loaded) {
     char magic[8];
-    int32_t hdr[6];
     f.read(magic, sizeof magic);
-    for (int32_t& value : hdr)
-        if (!readLE32(f, value)) { g_nnueError = "truncated header"; return false; }
-    if (!f || std::memcmp(magic, "LCNNUE01", 8) != 0) {
-        g_nnueError = "bad LCNNUE01 magic";
+    if (!f) { g_nnueError = "truncated magic"; return false; }
+    const bool isV1 = (std::memcmp(magic, "LCNNUE01", 8) == 0);
+    const bool isV2 = (std::memcmp(magic, "LCNNUE02", 8) == 0);
+    if (!isV1 && !isV2) {
+        g_nnueError = "bad LCNNUE magic";
         return false;
     }
+    int32_t hdr[7] = {};
+    const int hdrLen = isV2 ? 7 : 6;
+    for (int i = 0; i < hdrLen; i++)
+        if (!readLE32(f, hdr[i])) { g_nnueError = "truncated header"; return false; }
     const int kb = hdr[0];
-    if ((kb != 8 && kb != 16) || hdr[1] < 1 || hdr[1] > NN_MAXH ||
-        hdr[2] != NN_OUTPUT_BUCKETS || hdr[3] != NN_QA || hdr[4] != 64 || hdr[5] != 400) {
-        g_nnueError = "unsupported LCNNUE01 dimensions or quantisation constants";
+    const int threatInputs = isV2 ? hdr[1] : 0;
+    const int h = isV2 ? hdr[2] : hdr[1];
+    const int ob = isV2 ? hdr[3] : hdr[2];
+    const int qa = isV2 ? hdr[4] : hdr[3];
+    const int qb = isV2 ? hdr[5] : hdr[4];
+    const int scale = isV2 ? hdr[6] : hdr[5];
+    if ((kb != 8 && kb != 16) || (isV2 && threatInputs != 9216) || h < 1 || h > NN_MAXH ||
+        ob != NN_OUTPUT_BUCKETS || qa != NN_QA || qb != 64 || scale != 400) {
+        g_nnueError = "unsupported LCNNUE dimensions or quantisation constants";
         return false;
     }
-    const int h = hdr[1];
-    const std::streamoff expected = 8 + 6 * 4 +
-        2LL * ((int64_t)kb * 768 * h + h + (int64_t)NN_OUTPUT_BUCKETS * 2 * h) +
+    const std::streamoff expected = 8 + hdrLen * 4 +
+        2LL * ((int64_t)kb * 768 * h + (int64_t)threatInputs * h + h + (int64_t)NN_OUTPUT_BUCKETS * 2 * h) +
         4LL * NN_OUTPUT_BUCKETS;
     if (fileSize != expected) { g_nnueError = "unexpected file size"; return false; }
 
     BucketedNNUE n;
-    n.kingBuckets = kb; n.h = h; n.qa = hdr[3]; n.qb = hdr[4]; n.scale = hdr[5];
+    n.kingBuckets = kb; n.threatInputs = threatInputs; n.h = h; n.qa = qa; n.qb = qb; n.scale = scale;
     if (!readLE16Vector(f, n.w1, (size_t)kb * 768 * h) ||
+        (threatInputs > 0 && !readLE16Vector(f, n.wThreat, (size_t)threatInputs * h)) ||
         !readLE16Vector(f, n.b1, h) ||
         !readLE16Vector(f, n.outW, (size_t)NN_OUTPUT_BUCKETS * 2 * h)) {
         g_nnueError = "truncated weights";
@@ -1658,7 +1669,7 @@ bool loadBucketedNNUEStream(std::istream& f, std::streamoff fileSize, BucketedNN
         if (!readLE32(f, value)) { g_nnueError = "truncated output biases"; return false; }
     if (f.peek() != std::char_traits<char>::eof()) { g_nnueError = "unexpected trailing data"; return false; }
 
-    n.int16Safe = (h % 16 == 0);
+    n.int16Safe = (h % 16 == 0) && (n.threatInputs == 0);
     if (n.int16Safe) {
         std::vector<int16_t> col(768);
         for (int b = 0; b < kb && n.int16Safe; b++) {
@@ -1800,7 +1811,8 @@ bool loadNNUE(const std::string& path) {
             return false;
         }
         if (probe.gcount() == (std::streamsize)sizeof magic) {
-            if (std::memcmp(magic, "LCNNUE01", sizeof magic) == 0)
+            if (std::memcmp(magic, "LCNNUE01", sizeof magic) == 0 ||
+                std::memcmp(magic, "LCNNUE02", sizeof magic) == 0)
                 return loadBucketedNNUE(path);
             if (std::memcmp(magic, "NNUE768\0", sizeof magic) == 0)
                 return loadNNUE768(path);
@@ -2543,6 +2555,29 @@ inline int bucketedOut(const int16_t* __restrict us, const int16_t* __restrict t
     return (int)(numerator / denominator);
 }
 
+inline void addThreatFeatures32(const Board& b, int persp, bool mirrorFiles, const BucketedNNUE& n, int32_t* __restrict av) {
+    if (n.threatInputs <= 0) return;
+    const int h = n.h;
+    U64 occ = b.all;
+    while (occ) {
+        const int toSq = popLsb(occ);
+        const int vColor = (b.occ[BLACK] & bit(toSq)) ? BLACK : WHITE;
+        const int relVictim = (vColor == persp ? 0 : 6) + b.mb[toSq];
+        int orientedTo = toSq;
+        if (persp == BLACK) orientedTo ^= 56;
+        if (mirrorFiles) orientedTo ^= 7;
+        U64 att = b.attackersTo(toSq, b.all);
+        while (att) {
+            const int fromSq = popLsb(att);
+            const int aColor = (b.occ[BLACK] & bit(fromSq)) ? BLACK : WHITE;
+            const int relAtk = (aColor == persp ? 0 : 6) + b.mb[fromSq];
+            const size_t tIdx = (size_t)(relAtk * 12 + relVictim) * 64 + orientedTo;
+            const int16_t* __restrict row = n.wThreat.data() + tIdx * h;
+            for (int i = 0; i < h; i++) av[i] += row[i];
+        }
+    }
+}
+
 int bucketedNNUEEval(const Board& b, const BucketedNNUE& n) {
     const int h = n.h;
     alignas(64) int32_t acc[2 * NN_MAXH];
@@ -2566,6 +2601,7 @@ int bucketedNNUEEval(const Board& b, const BucketedNNUE& n) {
                     for (int i = 0; i < h; i++) av[i] += row[i];
                 }
             }
+        if (n.threatInputs > 0) addThreatFeatures32(b, persp, mirrorFiles, n, av);
     }
 
     const int pieceCount = popcount(b.all);
@@ -3080,6 +3116,8 @@ constexpr int FEAT_MAX = 1048575;
 constexpr int FEAT_ROOT_VERIFY = 524288;
 int g_feat = FEAT_DEFAULT;
 int g_aggression = 0;  // Mikhail Tal king-attacking personality (0 = neutral, 100 = Tal, up to 200)
+int g_moreComplex = 0; // Anti-liquidation / keep-tension personality (0 = neutral, 100 = max complexity)
+int g_rapidAttack = 0; // Search-level LMR reduction for wing-pawn storms & king-zone attacks (0..100)
 
 // Scar Memory (Anti-Repeat Hash): stores historical (Board::key, Move) positions where the engine
 // previously lost or allowed an unfavorable draw, applying a bounded root penalty so traps are never repeated.
@@ -3571,6 +3609,22 @@ struct alignas(64) Search {
                 sc += (b.stm == rootColor) ? activeBonus : -activeBonus;
             }
         }
+        // MoreComplex: anti-liquidation & tension keeper in balanced/slightly-better positions (-120..+80 cp).
+        // Smoothly tapers at both ends (-120..-60 and +40..+80) to avoid step discontinuities, and drops to 0 when winning >= +80 cp.
+        if (g_moreComplex > 0 && rootEval > -120 && rootEval < 80) {
+            const int effComp = (rootEval < -60) ? (g_moreComplex * (rootEval + 120)) / 60
+                              : (rootEval <= 40) ? g_moreComplex
+                                                 : (g_moreComplex * (80 - rootEval)) / 40;
+            const U64 queens = b.pc[WHITE][QUEEN] | b.pc[BLACK][QUEEN];
+            const U64 nonPawnPieces = (b.all ^ b.pc[WHITE][PAWN] ^ b.pc[BLACK][PAWN] ^ b.pc[WHITE][KING] ^ b.pc[BLACK][KING]);
+            const int nQueens = popcount(queens);
+            const int nMinorsRooks = popcount(nonPawnPieces) - nQueens;
+            int comp = (nQueens == 2 ? 8 : 0) + std::min(14, (nMinorsRooks * 3) / 2);
+            const int wk2 = lsb(b.pc[WHITE][KING]) & 7, bk2 = lsb(b.pc[BLACK][KING]) & 7;
+            if ((wk2 <= 2 && bk2 >= 5) || (wk2 >= 5 && bk2 <= 2)) comp += 4;
+            const int compBonus = (std::min(24, comp) * effComp) / 100;
+            sc += (b.stm == rootColor) ? compBonus : -compBonus;
+        }
         // Endgame Mop-Up: ONLY when overwhelmingly ahead (|sc| > 550) in low-piece endings (<= 8 pieces),
         // gently herding the losing King to the edge/corner without distorting close 1-pawn Rook endgames.
         if (std::abs(sc) > 550) {
@@ -3679,6 +3733,15 @@ struct alignas(64) Search {
         std::swap(sc[i], sc[bi]);
     }
 
+    static bool hasAnyLegalMove(const Board& b, const Board::PinCheckInfo& ci) {
+        MoveList allMoves;
+        b.genPseudo(allMoves);
+        for (int k = 0; k < allMoves.n; k++) {
+            if (b.isLegal(allMoves.m[k], ci)) return true;
+        }
+        return false;
+    }
+
     // Quiescence: captures/promotions at all qplies, plus non-losing quiet checks when verifying Razoring (`verifyChecks`)
     // so Queen/Rook sacrifices leading to quiet checkmates (e.g. 1.Qb8+! Nxb8 2.Rd8#) are never razored away at depth 1-3!
     int qsearch(const Board& b, int alpha, int beta, int ply, bool verifyChecks = false, bool knownNotCheck = false) {
@@ -3727,7 +3790,11 @@ struct alignas(64) Search {
         if (!check) {
             best = eval(b, ply, ttRawEval, &rawEv);
             if (g_feat & 65536) best += evalCorrection(b, ply);
-            if (best >= beta) return best;
+            if (best >= beta) {
+                if (popcount(b.all) <= 10 && !hasAnyLegalMove(b, b.computePinInfo(true)))
+                    return drawScore(b);
+                return best;
+            }
             if (best > alpha) alpha = best;
         }
         const Board::PinCheckInfo ci = (verifyChecks && !check) ? b.computePinCheck(true) : b.computePinInfo(!check);
@@ -3805,15 +3872,7 @@ struct alignas(64) Search {
         }
         if (legal == 0) {
             if (check) return -MATE + ply;
-            if (popcount(b.all) <= 10) {
-                MoveList allMoves;
-                b.genPseudo(allMoves);
-                bool anyLegal = false;
-                for (int k = 0; k < allMoves.n; k++) {
-                    if (b.isLegal(allMoves.m[k], ci)) { anyLegal = true; break; }
-                }
-                if (!anyLegal) return drawScore(b);
-            }
+            if (popcount(b.all) <= 10 && !hasAnyLegalMove(b, ci)) return drawScore(b);
         }
         if (g_feat & 8) {
             int flag = best <= alphaOrig ? TT_UPPER : best >= beta ? TT_LOWER : TT_EXACT;
@@ -4238,6 +4297,16 @@ struct alignas(64) Search {
                         if (passedPush) r1024 -= 1024;
                         if (mover != PAWN && mover != KING && (enemyPawnAtt & bit(m.from)) && !(enemyPawnAtt & bit(m.to))) r1024 -= 1024;
                         if (mover != PAWN && mover != KING && (kingAtt[lsb(b.pc[b.stm ^ 1][KING])] & bit(m.to)) && !(enemyPawnAtt & bit(m.to))) r1024 -= 512;
+                        if (g_rapidAttack > 0 && b.pc[b.stm][QUEEN] && !(enemyPawnAtt & bit(m.to))) {
+                            const int ek = lsb(b.pc[b.stm ^ 1][KING]);
+                            const U64 kzFiles = fileMask[ek & 7] | adjFileMask[ek & 7];
+                            if (mover == PAWN) {
+                                const int rRank = (b.stm == WHITE) ? (m.to >> 3) : (7 - (m.to >> 3));
+                                if (rRank >= 3 && (kzFiles & bit(m.to))) r1024 -= (512 * g_rapidAttack) / 100;
+                            } else if (mover != KING && ((shieldMask[b.stm ^ 1][ek] | kingAtt[ek]) & bit(m.to))) {
+                                r1024 -= (384 * g_rapidAttack) / 100;
+                            }
+                        }
                         if (deepQueenCap) r1024 -= 512;
                         // Asymmetric passed-pawn contest guard: catch Rook/Queen/blockader replies to rank 6/7 passed-pawn pushes (e.g. 60...Ra5 vs 60.a6).
                         if (mover != PAWN && mover != KING && prev && b.mb[prev->to] == PAWN) {
@@ -4798,44 +4867,46 @@ void uciLoop() {
                  "option name SyzygyProbeLimit type spin default 7 min 0 max 7\n"
                  "option name Contempt type spin default 0 min -100 max 100\n"
                  "option name Aggression type spin default 0 min 0 max 200\n"
+                 "option name MoreComplex type spin default 0 min 0 max 100\n"
+                 "option name RapidAttack type spin default 0 min 0 max 100\n"
                  "option name ScarFile type string default <empty>\n"
                  "option name HKPMatAnchor type spin default 100 min 0 max 200\n"
                  "option name EvalScale type spin default 187 min 0 max 800\n"
-                 "option name RFP_Mult type spin default 188 min 30 max 220\n"
-                 "option name RFP_Imp type spin default 128 min 0 max 150\n"
-                 "option name FP_Base type spin default 34 min 10 max 240\n"
-                 "option name FP_Imp type spin default 207 min 30 max 220\n"
-                 "option name FP_NoImp type spin default 73 min 20 max 180\n"
-                 "option name Razor_Mult type spin default 331 min 80 max 450\n"
-                 "option name NMP_Div type spin default 206 min 60 max 400\n"
-                 "option name ProbCut_Margin type spin default 116 min 60 max 400\n"
-                 "option name LMR_Base type spin default 158 min 10 max 180\n"
-                 "option name LMR_Div type spin default 204 min 100 max 400\n"
-                 "option name Asp_Delta type spin default 15 min 5 max 60\n"
-                 "option name Razor_Base type spin default 141 min 50 max 300\n"
-                 "option name RFP_TtPv type spin default 35 min 0 max 100\n"
+                 "option name RFP_Mult type spin default 181 min 30 max 220\n"
+                 "option name RFP_Imp type spin default 146 min 0 max 150\n"
+                 "option name FP_Base type spin default 60 min 10 max 240\n"
+                 "option name FP_Imp type spin default 174 min 30 max 220\n"
+                 "option name FP_NoImp type spin default 101 min 20 max 180\n"
+                 "option name Razor_Mult type spin default 270 min 80 max 450\n"
+                 "option name NMP_Div type spin default 309 min 60 max 400\n"
+                 "option name ProbCut_Margin type spin default 159 min 60 max 400\n"
+                 "option name LMR_Base type spin default 173 min 10 max 180\n"
+                 "option name LMR_Div type spin default 247 min 100 max 400\n"
+                 "option name Asp_Delta type spin default 6 min 5 max 60\n"
+                 "option name Razor_Base type spin default 121 min 50 max 300\n"
+                 "option name RFP_TtPv type spin default 47 min 0 max 100\n"
                  "option name NMP_Base type spin default 3 min 2 max 5\n"
-                 "option name QS_Delta type spin default 433 min 80 max 450\n"
+                 "option name QS_Delta type spin default 379 min 80 max 450\n"
                  "option name LMP_BaseImp type spin default 10 min 2 max 12\n"
                  "option name LMP_BaseNoImp type spin default 5 min 1 max 8\n"
-                 "option name FP_HistDiv type spin default 63 min 16 max 256\n"
-                 "option name HistPrune_Mult type spin default 3060 min 600 max 3600\n"
-                 "option name QuietSEE_Mult type spin default 68 min 10 max 80\n"
-                 "option name CapSEE_Mult type spin default 141 min 20 max 160\n"
-                 "option name CapSEE_HistDiv type spin default 44 min 8 max 128\n"
-                 "option name SE_Margin type spin default 214 min 100 max 350\n"
-                 "option name SE_DblMargin type spin default 52 min 5 max 80\n"
-                 "option name LMR_HistDiv type spin default 6 min 2 max 12\n"
-                 "option name LMR_CutNode type spin default 744 min 256 max 2048\n"
-                 "option name LMR_TtPv type spin default 457 min 256 max 2048\n"
-                 "option name LMR_NoImp type spin default 452 min 256 max 2048\n"
-                 "option name LMR_Killer type spin default 729 min 256 max 2048\n"
-                 "option name LMR_TtCap type spin default 327 min 256 max 2048\n"
+                 "option name FP_HistDiv type spin default 25 min 16 max 256\n"
+                 "option name HistPrune_Mult type spin default 2622 min 600 max 3600\n"
+                 "option name QuietSEE_Mult type spin default 54 min 10 max 80\n"
+                 "option name CapSEE_Mult type spin default 159 min 20 max 160\n"
+                 "option name CapSEE_HistDiv type spin default 56 min 8 max 128\n"
+                 "option name SE_Margin type spin default 141 min 100 max 350\n"
+                 "option name SE_DblMargin type spin default 50 min 5 max 80\n"
+                 "option name LMR_HistDiv type spin default 5 min 2 max 12\n"
+                 "option name LMR_CutNode type spin default 628 min 256 max 2048\n"
+                 "option name LMR_TtPv type spin default 396 min 256 max 2048\n"
+                 "option name LMR_NoImp type spin default 489 min 256 max 2048\n"
+                 "option name LMR_Killer type spin default 269 min 256 max 2048\n"
+                 "option name LMR_TtCap type spin default 838 min 256 max 2048\n"
                  "option name Hist_Mult type spin default 34 min 10 max 60\n"
-                 "option name Hist_Max type spin default 1181 min 600 max 3000\n"
-                 "option name Corr_Clamp type spin default 291 min 60 max 320\n"
-                 "option name Corr_Div type spin default 62 min 12 max 64\n"
-                 "option name CapHist_OrdDiv type spin default 14 min 8 max 128\n"
+                 "option name Hist_Max type spin default 1276 min 600 max 3000\n"
+                 "option name Corr_Clamp type spin default 202 min 60 max 320\n"
+                 "option name Corr_Div type spin default 56 min 12 max 64\n"
+                 "option name CapHist_OrdDiv type spin default 56 min 8 max 128\n"
                  "option name EvalFile type string default models/nnue_v6_16hm_h1024_800sb.bin\n"
                  "option name EvalFile2 type string default <empty>\n"
                  "option name UseNNUE type check default true\n"
@@ -4874,6 +4945,17 @@ void uciLoop() {
                     searcher.ownTT.clear();
                     searcher.lastRootColor = -1;
                 }
+            }
+            else if (name == "MoreComplex" && !value.empty()) {
+                const int mc = std::max(0, std::min(100, std::stoi(value)));
+                if (g_moreComplex != mc) {
+                    g_moreComplex = mc;
+                    searcher.ownTT.clear();
+                    searcher.lastRootColor = -1;
+                }
+            }
+            else if (name == "RapidAttack" && !value.empty()) {
+                g_rapidAttack = std::max(0, std::min(100, std::stoi(value)));
             }
             else if (name == "EvalScale" && !value.empty()) {
                 const int sc = std::max(0, std::min(800, std::stoi(value)));
@@ -5073,7 +5155,7 @@ void uciLoop() {
                 searcher.rootMovesRestricted = restrictRootMoves;
                 searcher.rootMoves = rootMoves;
                 // Lazy SMP: helpers search the same root with their own heuristics and the shared TT.
-                if (g_aggression && searcher.lastRootColor != -1 && searcher.lastRootColor != root.stm)
+                if ((g_aggression || g_moreComplex) && searcher.lastRootColor != -1 && searcher.lastRootColor != root.stm)
                     searcher.ownTT.clear();
                 searcher.lastRootColor = root.stm;
                 g_helperStop = false;
